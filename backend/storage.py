@@ -53,7 +53,7 @@ def initialize():
                 owner_id INTEGER REFERENCES users(id), category TEXT,
                 group_name TEXT, ssh_terminal_url TEXT,
                 traffic_enabled INTEGER NOT NULL DEFAULT 0, traffic_enabled_at INTEGER,
-                traffic_kind TEXT, traffic_message TEXT
+                traffic_kind TEXT, traffic_message TEXT, description TEXT, links TEXT
             );
             CREATE TABLE IF NOT EXISTS incidents (
                 id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -125,4 +125,10 @@ def initialize():
                 db.execute("ALTER TABLE requests_new RENAME TO requests")
                 db.execute("CREATE INDEX requests_by_time ON requests(project_id, occurred_at)")
             db.execute("PRAGMA user_version = 3")
+        if version < 4:
+            project_columns = {column["name"] for column in db.execute("PRAGMA table_info(projects)")}
+            for name in ("description", "links"):
+                if name not in project_columns:
+                    db.execute(f"ALTER TABLE projects ADD COLUMN {name} TEXT")
+            db.execute("PRAGMA user_version = 4")
         db.execute("CREATE INDEX IF NOT EXISTS projects_by_owner ON projects(owner_id, created_at)")

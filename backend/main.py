@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -139,7 +140,37 @@ class TerminalTarget(BaseModel):
         return self
 
 
-class ProjectInput(ProjectMetadata):
+class ProjectLink(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    label: str = Field(default="", max_length=40)
+    url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value):
+        try:
+            target = urlsplit(value)
+            valid = (target.scheme in ("http", "https") and target.hostname
+                     and target.username is None and target.password is None
+                     and not any(char.isspace() or ord(char) < 32 for char in value))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("관련 링크는 http:// 또는 https://로 시작하는 주소를 입력하세요.")
+        return value
+
+
+class ProjectAbout(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    description: str = Field(default="", max_length=2000)
+    links: list[ProjectLink] = Field(default_factory=list, max_length=10)
+
+    def columns(self):
+        links = [link.model_dump() for link in self.links]
+        return self.description or None, json.dumps(links, ensure_ascii=False) if links else None
+
+
+class ProjectInput(ProjectMetadata, ProjectAbout):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1, max_length=2048)
     interval_seconds: int = Field(default=60, ge=5, le=3600)
@@ -347,6 +378,7 @@ def serialize_project(row):
     result = dict(row)
     del result["agent_hash"]
     del result["next_check"]
+    result["links"] = json.loads(row["links"] or "[]")
     result["agent_state"] = (
         "live" if row["agent_seen_at"] and row["agent_seen_at"] >= int(time.time()) - 45 else
         "offline" if row["agent_hash"] or row["traffic_enabled"] else "unconfigured"
@@ -376,11 +408,12 @@ def create_project(data: ProjectInput, user=Depends(signed_in)):
     with database() as db:
         db.execute("""
             INSERT INTO projects (id, name, url, interval_seconds, ssh_host, ssh_user, ssh_port,
-                                  created_at, owner_id, category, group_name, ssh_terminal_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  created_at, owner_id, category, group_name, ssh_terminal_url,
+                                  description, links)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (project_id, data.name, data.url, data.interval_seconds,
               data.ssh_host or None, data.ssh_user or None, data.ssh_port, now, user["id"],
-              data.category or None, data.group_name or None, data.ssh_terminal_url))
+              data.category or None, data.group_name or None, data.ssh_terminal_url, *data.columns()))
         return serialize_project(fetch_project(db, project_id, user["id"]))
 
 
@@ -459,6 +492,15 @@ def update_settings(project_id: str, data: ProbeSettings, user=Depends(signed_in
                               ELSE MAX(?, last_checked + ?) END WHERE id = ? AND owner_id = ?
         """, (data.interval_seconds, category, group_name, terminal_url, int(time.time()), data.interval_seconds,
               project_id, user["id"]))
+        return serialize_project(fetch_project(db, project_id, user["id"]))
+
+
+@api.patch("/projects/{project_id}/about")
+def update_about(project_id: str, data: ProjectAbout, user=Depends(signed_in)):
+    with database() as db:
+        fetch_project(db, project_id, user["id"])
+        db.execute("UPDATE projects SET description = ?, links = ? WHERE id = ? AND owner_id = ?",
+                   (*data.columns(), project_id, user["id"]))
         return serialize_project(fetch_project(db, project_id, user["id"]))
 
 

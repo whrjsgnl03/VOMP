@@ -578,3 +578,29 @@ html, body { height: 100%; overscroll-behavior: none; }
 /* 트래픽 연결 */
 .traffic-empty { flex: 1; min-height: 0; display: grid; justify-items: center; align-content: center; gap: 10px; text-align: center; font-size: .9rem; line-height: 1.5; }
 .traffic-empty small { font-size: .74rem; }
+
+/* 프로젝트 소개 */
+.form textarea { width: 100%; min-height: 96px; padding: 9px 10px; resize: vertical; border: 1px solid #ffffff26; border-radius: 7px; background: #0f0e1466; color: var(--ink); font: inherit; font-size: .9rem; font-weight: 500; line-height: 1.55; }
+.form textarea::placeholder { color: #aaa8b3; }
+.link-fields { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.link-fields legend { margin-bottom: 7px; padding: 0; font-size: .84rem; font-weight: 700; }
+.link-fields .button { justify-self: start; }
+.link-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr) auto; gap: 8px; align-items: center; }
+.about-fields[open] { display: grid; gap: 12px; }
+.about-panel { min-height: 0; overflow: hidden; padding: 14px 16px; gap: 10px; align-content: stretch; grid-template-rows: auto minmax(0, 1fr); }
+.about-body { min-height: 0; overflow: auto; display: grid; align-content: start; gap: 10px; font-size: .87rem; line-height: 1.6; }
+.about-body p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.about-links { display: flex; flex-wrap: wrap; gap: 7px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.about-links li { min-width: 0; max-width: 100%; }
+.about-links a { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: .78rem; }
+.about-links a:hover { border-color: #b9b7ff; }
+.about-links svg { flex-shrink: 0; }
+.about-links span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail-bottom:has(.about-panel) { grid-template-rows: auto fit-content(42%) minmax(84px, 1fr); }
+.ssh-panel { order: -2; }
+.about-panel { order: -1; }
+@container content (width < 780px) {
+  .detail-bottom:has(.about-panel) { grid-template-rows: none; }
+  .about-panel { order: -3; }
+  .about-body { max-height: 260px; }
+}

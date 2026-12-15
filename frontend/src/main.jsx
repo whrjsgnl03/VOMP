@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Activity, ArrowLeft, ArrowRight, ArrowUpRight, Box, Check, ChevronDown,
-  CircleAlert, Clock3, Copy, Gauge, LayoutGrid, List, LogOut, Plus, Radio,
+  CircleAlert, Clock3, Copy, FileText, Gauge, LayoutGrid, Link2, List, LogOut, Pencil, Plus, Radio,
   Search, Server, Settings2, Terminal, Trash2, Users, X,
 } from 'lucide-react';
 import './style.css';
@@ -204,13 +204,82 @@ function ProjectLabelFields({ project, projects }) {
   </div>;
 }
 
+const LINK_LIMIT = 10;
+
+function AboutFields({ project, autoFocus }) {
+  const [links, setLinks] = useState(() => (project?.links || []).map((link, key) => ({ ...link, key })));
+  const nextKey = useRef(links.length);
+
+  return <>
+    <label>설명<textarea name="description" rows={5} maxLength={2000} defaultValue={project?.description || ''} autoFocus={autoFocus}
+      placeholder="어떤 프로젝트인지, 기억해 둘 내용을 적어 두세요." /></label>
+    <fieldset className="link-fields"><legend>관련 링크</legend>
+      {links.map((link) => <div className="link-row" key={link.key}>
+        <input name="link_label" aria-label="링크 이름" maxLength={40} defaultValue={link.label} placeholder="이름 (선택)" />
+        <input name="link_url" aria-label="링크 주소" maxLength={2048} inputMode="url" autoCapitalize="none" spellCheck={false}
+          defaultValue={link.url} placeholder="github.com/..." />
+        <button type="button" className="icon-button" aria-label="링크 빼기" onClick={() => setLinks(links.filter((item) => item !== link))}><X size={17} /></button>
+      </div>)}
+      {links.length < LINK_LIMIT && <button type="button" className="button secondary compact" onClick={() =>
+        setLinks([...links, { label: '', url: '', key: nextKey.current++ }])}><Plus size={15} />링크 추가</button>}
+    </fieldset>
+  </>;
+}
+
+function readAbout(form) {
+  const data = new FormData(form);
+  const labels = data.getAll('link_label');
+  return {
+    description: data.get('description'),
+    links: data.getAll('link_url').map((value, index) => ({ label: labels[index], url: value.trim() }))
+      .filter((link) => link.url)
+      .map((link) => ({ ...link, url: /^[a-z][a-z0-9+.-]*:/i.test(link.url) && !/^[^/]+:\d/.test(link.url) ? link.url : 'https://' + link.url })),
+  };
+}
+
+function linkName(link) {
+  if (link.label) return link.label;
+  try {
+    const url = new URL(link.url);
+    return (url.hostname.replace(/^www\./, '') + url.pathname).replace(/\/$/, '');
+  } catch {
+    return link.url;
+  }
+}
+
+function AboutForm({ project, onClose, onSaved }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(event) {
+    event.preventDefault();
+    setPending(true);
+    setError('');
+    try {
+      await api('/projects/' + project.id + '/about', { method: 'PATCH', body: JSON.stringify(readAbout(event.currentTarget)) });
+      onSaved();
+    } catch (failure) {
+      setError(failure.message);
+      setPending(false);
+    }
+  }
+
+  return <Modal title="프로젝트 소개" onClose={onClose}><form className="form" onSubmit={submit}>
+    <AboutFields project={project} autoFocus />
+    <ErrorText message={error} />
+    <div className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>취소</button>
+      <button className="button primary" disabled={pending}>{pending ? '저장 중…' : '저장'}</button></div>
+  </form></Modal>;
+}
+
 function ProjectForm({ projects, onClose, onSaved }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
 
   async function submit(event) {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget));
+    const { link_label, link_url, ...fields } = Object.fromEntries(new FormData(event.currentTarget));
+    const data = { ...fields, ...readAbout(event.currentTarget) };
     data.interval_seconds = Number(data.interval_seconds);
     data.ssh_port = Number(data.ssh_port || 22);
     setPending(true);
@@ -230,6 +299,7 @@ function ProjectForm({ projects, onClose, onSaved }) {
       <label>상태 확인 URL<input name="url" type="url" placeholder="https://example.com" maxLength={2048} required /></label>
       <label>상태 확인 주기 (초)<input name="interval_seconds" type="number" min={5} max={3600} defaultValue={60} required /></label>
       <ProjectLabelFields projects={projects} />
+      <details className="ssh-fields about-fields"><summary>설명과 관련 링크 (선택)</summary><AboutFields /></details>
       <details className="ssh-fields"><summary>SSH 접속 정보 (선택)</summary>
         <p className="muted small">지금 비워 두면 상세 화면에서 SSH 터미널을 처음 열 때 입력할 수 있습니다.</p>
         <div className="form-pair"><label>호스트<input name="ssh_host" placeholder="server.example.com" /></label><label>계정 이름<input name="ssh_user" placeholder="deploy" /></label></div>
@@ -636,6 +706,14 @@ function Detail({ id, projects, onBack, onChange }) {
     </section>
     <Logs projectId={id} selected={selected} />
     <div className="detail-bottom">
+      {project.links && <section className="panel detail-panel about-panel"><div className="section-heading"><h2><FileText size={19} /> 프로젝트 소개</h2>
+        <button className="button secondary compact" onClick={() => setModal('about')}><Pencil size={14} />{project.description || project.links.length ? '수정' : '작성'}</button></div>
+        <div className="about-body">
+          {project.links.length > 0 && <ul className="about-links">{project.links.map((link, index) => <li key={index}>
+            <a href={link.url} target="_blank" rel="noreferrer" title={link.url}><Link2 size={14} /><span>{linkName(link)}</span></a></li>)}</ul>}
+          {project.description ? <p>{project.description}</p> : !project.links.length && <p className="muted">설명과 GitHub, 문서 같은 링크를 붙여 둘 수 있습니다.</p>}
+        </div>
+      </section>}
       <section className="panel detail-panel incidents-panel"><div className="section-heading"><h2><Clock3 size={19} /> 장애·복구 기록</h2></div>
         {!data.incidents.length ? <p className="muted panel-message">기록된 장애가 없습니다.</p> : <ul className="incidents">
           {data.incidents.map((incident) => <li key={incident.started_at}>
@@ -653,6 +731,9 @@ function Detail({ id, projects, onBack, onChange }) {
     </div></div>
     {modal === 'settings' && <Settings project={project} projects={projects} onClose={() => setModal('')} onSaved={() => {
       changed(); setModal(''); setNotice('상태 확인 주기를 저장했습니다.');
+    }} />}
+    {modal === 'about' && <AboutForm project={project} onClose={() => setModal('')} onSaved={() => {
+      changed(); setModal(''); setNotice('프로젝트 소개를 저장했습니다.');
     }} />}
     {modal === 'server' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} onReady={startTraffic} /></Suspense>}
     {modal === 'terminal' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} /></Suspense>}
