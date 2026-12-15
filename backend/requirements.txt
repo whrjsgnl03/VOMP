@@ -1,0 +1,5 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+asyncssh>=2.18,<3
+websockets>=13,<17
+bcrypt>=4,<6

@@ -1,0 +1,13 @@
+.venv/
+node_modules/
+dist/
+__pycache__/
+*.sqlite3*
+.env
+.DS_Store
+.env.*
+.vercel/
+*.pem
+*.key
+# ChatGPT Sites 배포용 복사본 (별도 Git 저장소)
+sites/

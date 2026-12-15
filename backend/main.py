@@ -1,0 +1,592 @@
+import asyncio
+import hashlib
+import os
+import re
+import secrets
+import time
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from threading import BoundedSemaphore
+from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import asyncssh
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .monitor import run_monitor
+from .storage import account_key, database, initialize
+from .terminal import (
+    KeyNotInstalled, TerminalError, install_command, issue_ticket, terminal_key, terminal_socket, websocket_url,
+)
+from .traffic import check_source, record_events, run_traffic
+
+COOKIE = "vomp_session"
+SESSION_TTL = 7 * 24 * 3600
+WEB_SESSION_TTL = 8 * 3600
+WEB_ORIGIN = os.getenv("VOMP_WEB_ORIGIN", "").rstrip("/")
+DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+PASSWORD_WORK = BoundedSemaphore(4)
+
+
+@asynccontextmanager
+async def lifespan(_application):
+    initialize()
+    workers = [asyncio.create_task(run_monitor()), asyncio.create_task(run_traffic())]
+    try:
+        yield
+    finally:
+        for worker in workers:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+
+app = FastAPI(title="VOMP", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+api = APIRouter(prefix="/api")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request, error):
+    return JSONResponse({"detail": [{"loc": item["loc"], "msg": item["msg"]}
+                                    for item in error.errors()]}, status_code=422)
+
+
+@app.middleware("http")
+async def browser_security(request, call_next):
+    if request.url.path.startswith("/api/"):
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            local_origin = os.getenv("VOMP_ORIGIN", "").rstrip("/") or str(request.base_url).rstrip("/")
+            allowed_web = WEB_ORIGIN and origin == WEB_ORIGIN
+            if not allowed_web and (request.headers.get("sec-fetch-site") == "cross-site" or (
+                origin and origin != local_origin
+            )):
+                return Response(status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+    else:
+        response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+if WEB_ORIGIN:
+    app.add_middleware(CORSMiddleware, allow_origins=[WEB_ORIGIN],
+                       allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                       allow_headers=["Authorization", "Content-Type"])
+
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=False)
+    name: str = Field(min_length=2, max_length=48, pattern=r"^[\w.-]+$")
+    password: str = Field(min_length=10, max_length=128)
+
+
+class SetupCredentials(Credentials):
+    setup_code: str = Field(default="", max_length=250)
+
+
+class ProjectMetadata(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    category: str | None = Field(default=None, max_length=48)
+    group_name: str | None = Field(default=None, max_length=48)
+    ssh_terminal_url: str | None = Field(default=None, max_length=600)
+
+    @field_validator("ssh_terminal_url")
+    @classmethod
+    def validate_terminal_url(cls, value):
+        if not value:
+            return None
+        try:
+            target = urlsplit(value)
+        except ValueError as error:
+            raise ValueError("Google Cloud 브라우저 SSH 주소를 입력하세요.") from error
+        if target.scheme != "https" or target.netloc != "ssh.cloud.google.com" or not re.fullmatch(
+            r"/v2/ssh/projects/[a-z0-9][a-z0-9-]{0,63}/zones/[a-z0-9-]{1,40}/instances/[a-z][a-z0-9-]{0,62}/?",
+            target.path,
+        ):
+            raise ValueError("Google Cloud에서 열린 SSH 터미널의 주소를 입력하세요.")
+        # 연결 옵션만 저장하고 브라우저의 계정 선택이나 인증 관련 값은 제외한다.
+        options = {
+            key: val for key, val in parse_qsl(target.query)
+            if (key == "projectNumber" and re.fullmatch(r"[0-9]{1,20}", val))
+            or (key == "useAdminProxy" and val in ("true", "false"))
+        }
+        return urlunsplit(("https", "ssh.cloud.google.com", target.path.rstrip("/"), urlencode(options), ""))
+
+
+def check_ssh_target(host, user):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", host) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]*", user):
+        raise ValueError("SSH 호스트 또는 계정 이름의 형식을 확인하세요.")
+
+
+class TerminalTarget(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    host: str = Field(min_length=1, max_length=253)
+    user: str | None = Field(default=None, max_length=64)
+    port: int = Field(default=22, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        check_ssh_target(self.host, self.user or "user")
+        return self
+
+
+class ProjectInput(ProjectMetadata):
+    name: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=1, max_length=2048)
+    interval_seconds: int = Field(default=60, ge=5, le=3600)
+    ssh_host: str | None = Field(default=None, max_length=253)
+    ssh_user: str | None = Field(default=None, max_length=64)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def validate_addresses(self):
+        try:
+            parsed = urlsplit(self.url)
+            valid = (
+                parsed.scheme in ("http", "https") and parsed.hostname
+                and parsed.username is None and parsed.password is None
+                and not parsed.fragment and not any(char.isspace() or ord(char) < 32 for char in self.url)
+                and (parsed.port is None or parsed.port > 0)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("http:// 또는 https://로 시작하는 주소를 입력하세요.")
+        if bool(self.ssh_host) != bool(self.ssh_user):
+            raise ValueError("SSH 호스트와 계정 이름을 함께 입력하세요.")
+        if self.ssh_host:
+            check_ssh_target(self.ssh_host, self.ssh_user)
+        return self
+
+
+class ProbeSettings(ProjectMetadata):
+    interval_seconds: int = Field(ge=5, le=3600)
+
+
+class TrafficEvent(BaseModel):
+    id: str = Field(min_length=1, max_length=120, pattern=r"^[\w.:-]+$")
+    occurred_at: int = Field(ge=0)
+    method: str = Field(pattern=r"^[A-Z]{2,12}$")
+    route: str = Field(min_length=1, max_length=300, pattern=r"^/[^\r\n]*$")
+    status: int = Field(ge=100, le=599)
+    duration_ms: float = Field(ge=0, le=3_600_000)
+
+
+class TrafficBatch(BaseModel):
+    events: list[TrafficEvent] = Field(default_factory=list, max_length=250)
+    deployment: Literal["success", "failed", "building"] | None = None
+
+
+def token_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def password_hash(password, salt):
+    with PASSWORD_WORK:
+        return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=32768, r=8, p=1,
+                              maxmem=64 * 1024 * 1024).hex()
+
+
+def limit_auth(request, scope, window, limit):
+    now = int(time.time())
+    bucket = now - now % window
+    client = token_hash(request.client.host if request.client else "unknown")
+    with database() as db:
+        db.execute("DELETE FROM auth_attempts WHERE bucket < ?", (now - 1800,))
+        db.execute("""
+            INSERT INTO auth_attempts VALUES (?, ?, ?, 1)
+            ON CONFLICT(scope, client_key, bucket) DO UPDATE SET attempts = attempts + 1
+        """, (scope, client, bucket))
+        count = db.execute("SELECT attempts FROM auth_attempts WHERE scope = ? AND client_key = ? AND bucket = ?",
+                           (scope, client, bucket)).fetchone()[0]
+    if count > limit:
+        raise HTTPException(429, "요청이 너무 많습니다. 잠시 뒤 다시 시도하세요.",
+                            headers={"Retry-After": str(bucket + window - now)})
+
+
+def is_external_web(request):
+    return bool(WEB_ORIGIN and request.headers.get("origin") == WEB_ORIGIN)
+
+
+def session_token(request):
+    if is_external_web(request):
+        auth = request.headers.get("authorization", "")
+        return auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+    return request.cookies.get(COOKIE, "")
+
+
+def create_session(db, request, response, user):
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    external = is_external_web(request)
+    ttl = WEB_SESSION_TTL if external else SESSION_TTL
+    db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+    db.execute("INSERT INTO sessions(token_hash, expires_at, user_id) VALUES (?, ?, ?)",
+               (token_hash(token), now + ttl, user["id"]))
+    result = {"name": user["name"], "role": user["role"]}
+    if external:
+        return {**result, "access_token": token}
+    response.set_cookie(COOKIE, token, max_age=ttl, httponly=True,
+                        samesite="strict", secure=os.getenv("VOMP_SECURE_COOKIE") == "1")
+    return result
+
+
+def signed_in(request: Request):
+    token = session_token(request)
+    with database() as db:
+        user = db.execute("""
+            SELECT users.id, users.name, users.role FROM sessions
+            JOIN users ON users.id = sessions.user_id
+            WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+        """, (token_hash(token), int(time.time()))).fetchone()
+    if user is None:
+        raise HTTPException(401, "로그인이 필요합니다.")
+    return user
+
+
+def admin_only(user=Depends(signed_in)):
+    if user["role"] != "admin":
+        raise HTTPException(403, "관리자 계정으로 접속하세요.")
+
+
+@api.get("/session")
+def session(request: Request):
+    with database() as db:
+        account = db.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone()
+    if account is None:
+        return {"needs_setup": True, "requires_code": bool(os.getenv("VOMP_SETUP_CODE")), "name": None}
+    try:
+        user = signed_in(request)
+    except HTTPException:
+        return {"needs_setup": False, "name": None}
+    return {"needs_setup": False, "name": user["name"], "role": user["role"]}
+
+
+@api.post("/setup", status_code=201)
+def setup(data: SetupCredentials, request: Request, response: Response):
+    limit_auth(request, "setup", 900, 8)
+    required = os.getenv("VOMP_SETUP_CODE", "")
+    if WEB_ORIGIN and not required:
+        raise HTTPException(403, "백엔드에서 초기 설정 코드를 먼저 설정하세요.")
+    if required and not secrets.compare_digest(data.setup_code.encode(), required.encode()):
+        raise HTTPException(403, "초기 설정 코드를 확인하세요.")
+    salt = secrets.token_hex(16)
+    digest = password_hash(data.password, salt)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone():
+            raise HTTPException(409, "관리자 계정이 이미 등록되었습니다.")
+        user = db.execute("""
+            INSERT INTO users(name, name_key, salt, password_hash, role, created_at)
+            VALUES (?, ?, ?, ?, 'admin', ?) RETURNING id, name, role
+        """, (data.name, account_key(data.name), salt, digest, int(time.time()))).fetchone()
+        db.execute("UPDATE projects SET owner_id = ? WHERE owner_id IS NULL", (user["id"],))
+        return create_session(db, request, response, user)
+
+
+@api.post("/register", status_code=201)
+def register(data: Credentials, request: Request, response: Response):
+    limit_auth(request, "register", 900, 8)
+    salt = secrets.token_hex(16)
+    digest = password_hash(data.password, salt)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone():
+            raise HTTPException(409, "관리자 초기 설정이 끝난 뒤 회원가입할 수 있습니다.")
+        user = db.execute("""
+            INSERT INTO users(name, name_key, salt, password_hash, role, created_at)
+            VALUES (?, ?, ?, ?, 'member', ?) ON CONFLICT(name_key) DO NOTHING
+            RETURNING id, name, role
+        """, (data.name, account_key(data.name), salt, digest, int(time.time()))).fetchone()
+        if user is None:
+            raise HTTPException(409, "이미 사용 중인 계정 이름입니다.")
+        return create_session(db, request, response, user)
+
+
+@api.post("/login")
+def login(data: Credentials, request: Request, response: Response):
+    limit_auth(request, "login", 60, 20)
+    with database() as db:
+        account = db.execute("SELECT * FROM users WHERE name_key = ?", (account_key(data.name),)).fetchone()
+        digest = password_hash(data.password, account["salt"] if account else "0" * 32)
+        if not account or not secrets.compare_digest(digest, account["password_hash"]):
+            raise HTTPException(401, "계정 이름 또는 비밀번호를 확인하세요.")
+        return create_session(db, request, response, account)
+
+
+@api.post("/logout")
+def logout(request: Request, response: Response):
+    with database() as db:
+        db.execute("DELETE FROM sessions WHERE token_hash = ?",
+                   (token_hash(session_token(request)),))
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+def fetch_project(db, project_id, owner_id=None):
+    if owner_id is None:
+        row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    else:
+        row = db.execute("SELECT * FROM projects WHERE id = ? AND owner_id = ?",
+                         (project_id, owner_id)).fetchone()
+    if row is None:
+        raise HTTPException(404, "프로젝트를 찾을 수 없습니다.")
+    return row
+
+
+def serialize_project(row):
+    result = dict(row)
+    del result["agent_hash"]
+    del result["next_check"]
+    result["agent_state"] = (
+        "live" if row["agent_seen_at"] and row["agent_seen_at"] >= int(time.time()) - 45 else
+        "offline" if row["agent_hash"] or row["traffic_enabled"] else "unconfigured"
+    )
+    result["ssh_command"] = (
+        f'ssh -p {row["ssh_port"]} {row["ssh_user"]}@{row["ssh_host"]}'
+        if row["ssh_host"] else None
+    )
+    return result
+
+
+@api.get("/projects")
+def projects(user=Depends(signed_in)):
+    with database() as db:
+        rows = db.execute("""
+            SELECT * FROM projects WHERE owner_id = ?
+            ORDER BY CASE status WHEN 'down' THEN 0 WHEN 'blocked' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END,
+                     created_at DESC, name
+        """, (user["id"],))
+        return [serialize_project(row) for row in rows]
+
+
+@api.post("/projects", status_code=201)
+def create_project(data: ProjectInput, user=Depends(signed_in)):
+    project_id = secrets.token_hex(8)
+    now = int(time.time())
+    with database() as db:
+        db.execute("""
+            INSERT INTO projects (id, name, url, interval_seconds, ssh_host, ssh_user, ssh_port,
+                                  created_at, owner_id, category, group_name, ssh_terminal_url)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (project_id, data.name, data.url, data.interval_seconds,
+              data.ssh_host or None, data.ssh_user or None, data.ssh_port, now, user["id"],
+              data.category or None, data.group_name or None, data.ssh_terminal_url))
+        return serialize_project(fetch_project(db, project_id, user["id"]))
+
+
+@api.get("/projects/{project_id}")
+def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", user=Depends(signed_in)):
+    now = int(time.time())
+    step = {"15": 30, "60": 120, "360": 720}[window]
+    end = now - now % step + step
+    start = end - int(window) * 60
+    with database() as db:
+        project = serialize_project(fetch_project(db, project_id, user["id"]))
+        incidents = db.execute("""
+            SELECT started_at, resolved_at FROM incidents WHERE project_id = ?
+            ORDER BY started_at DESC LIMIT 50
+        """, (project_id,)).fetchall()
+        samples = db.execute("""
+            SELECT occurred_at - occurred_at % ? AS bucket, COUNT(*) AS requests,
+                   SUM(status >= 500) AS errors, ROUND(AVG(duration_ms)) AS latency_ms
+            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ?
+            GROUP BY bucket
+        """, (step, project_id, start, end)).fetchall()
+        heartbeats = db.execute("""
+            SELECT DISTINCT seen_at - seen_at % ? AS bucket FROM collector_heartbeats
+            WHERE project_id = ? AND seen_at >= ? AND seen_at < ?
+        """, (step, project_id, start, end)).fetchall()
+    by_time = {row["bucket"]: dict(row) for row in samples}
+    observed = {row["bucket"] for row in heartbeats}
+    series = []
+    for timestamp in range(start, end, step):
+        sample = by_time.get(timestamp)
+        series.append({
+            "start": timestamp,
+            "end": timestamp + step,
+            "requests": sample["requests"] if sample else 0 if timestamp in observed else None,
+            "error_rate": round(sample["errors"] * 100 / sample["requests"], 2) if sample else None,
+            "latency_ms": sample["latency_ms"] if sample else None,
+        })
+    return {"project": project, "incidents": [dict(row) for row in incidents], "series": series}
+
+
+@api.delete("/projects/{project_id}")
+def delete_project(project_id: str, user=Depends(signed_in)):
+    with database() as db:
+        fetch_project(db, project_id, user["id"])
+        # 장애 기록, 요청 로그, SSH 키는 외래 키 설정에 따라 함께 지워진다.
+        db.execute("DELETE FROM projects WHERE id = ? AND owner_id = ?", (project_id, user["id"]))
+    return {"ok": True}
+
+
+@api.get("/projects/{project_id}/logs")
+def project_logs(project_id: str, start: int = Query(ge=0), end: int = Query(ge=0), user=Depends(signed_in)):
+    if not 0 < end - start <= 3600:
+        raise HTTPException(422, "한 시간 이내의 로그 구간을 선택하세요.")
+    with database() as db:
+        fetch_project(db, project_id, user["id"])
+        rows = db.execute("""
+            SELECT occurred_at, method, route, status, duration_ms
+            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ?
+            ORDER BY occurred_at DESC, rowid DESC LIMIT 100
+        """, (project_id, start, end))
+        return [dict(row) for row in rows]
+
+
+@api.patch("/projects/{project_id}/settings")
+def update_settings(project_id: str, data: ProbeSettings, user=Depends(signed_in)):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        project = fetch_project(db, project_id, user["id"])
+        category = data.category or None if "category" in data.model_fields_set else project["category"]
+        group_name = data.group_name or None if "group_name" in data.model_fields_set else project["group_name"]
+        terminal_url = (data.ssh_terminal_url if "ssh_terminal_url" in data.model_fields_set
+                        else project["ssh_terminal_url"])
+        db.execute("""
+            UPDATE projects SET interval_seconds = ?, category = ?, group_name = ?, ssh_terminal_url = ?,
+            next_check = CASE WHEN last_checked IS NULL THEN next_check
+                              ELSE MAX(?, last_checked + ?) END WHERE id = ? AND owner_id = ?
+        """, (data.interval_seconds, category, group_name, terminal_url, int(time.time()), data.interval_seconds,
+              project_id, user["id"]))
+        return serialize_project(fetch_project(db, project_id, user["id"]))
+
+
+@api.post("/projects/{project_id}/terminal")
+def save_terminal(project_id: str, data: TerminalTarget, user=Depends(signed_in)):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        fetch_project(db, project_id, user["id"])
+        account = data.user
+        if not account:
+            # 주소만 입력하면 이 회원이 같은 서버, 그다음 최근 서버에서 쓴 계정을 사용한다.
+            known = db.execute("""
+                SELECT ssh_user FROM projects WHERE owner_id = ? AND ssh_user IS NOT NULL
+                ORDER BY ssh_host = ? DESC, created_at DESC LIMIT 1
+            """, (user["id"], data.host)).fetchone()
+            if known is None:
+                raise HTTPException(422, "처음 연결하는 서버입니다. 계정 이름을 붙여 ubuntu@서버주소처럼 입력하세요.")
+            account = known["ssh_user"]
+        db.execute("UPDATE projects SET ssh_host = ?, ssh_user = ?, ssh_port = ? WHERE id = ? AND owner_id = ?",
+                   (data.host, account, data.port, project_id, user["id"]))
+        key = terminal_key(db, project_id)
+        # 접속 정보를 다시 저장하면 다음 접속에서 서버 키를 새로 확인한다.
+        db.execute("UPDATE ssh_terminals SET host_key = NULL WHERE project_id = ?", (project_id,))
+        return {"command": install_command(key["public_key"])}
+
+
+@api.post("/projects/{project_id}/terminal/ticket")
+def open_terminal(project_id: str, user=Depends(signed_in)):
+    with database() as db:
+        project = fetch_project(db, project_id, user["id"])
+        if not project["ssh_host"]:
+            raise HTTPException(409, "SSH 접속 정보를 먼저 입력하세요.")
+        key = terminal_key(db, project_id)
+    return {"ticket": issue_ticket(project_id, user["id"]), "url": websocket_url(),
+            "command": install_command(key["public_key"])}
+
+
+@api.post("/projects/{project_id}/traffic")
+async def start_traffic(project_id: str, user=Depends(signed_in)):
+    with database() as db:
+        project = fetch_project(db, project_id, user["id"])
+    if not project["ssh_host"]:
+        raise HTTPException(409, "서버 주소를 먼저 입력하세요.")
+    try:
+        kind = await asyncio.wait_for(check_source(project_id, user["id"], project["url"]), timeout=17)
+    except KeyNotInstalled as error:
+        raise HTTPException(409, str(error)) from error
+    except TerminalError as error:
+        raise HTTPException(422, str(error)) from error
+    except (OSError, asyncio.TimeoutError, asyncssh.Error) as error:
+        raise HTTPException(422, "서버 확인이 중간에 끊어졌습니다. 다시 시도하세요.") from error
+    with database() as db:
+        db.execute("""
+            UPDATE projects SET traffic_enabled = 1, traffic_enabled_at = ?, traffic_kind = ?, traffic_message = NULL
+            WHERE id = ? AND owner_id = ?
+        """, (int(time.time()), kind, project_id, user["id"]))
+    return {"kind": kind}
+
+
+@api.delete("/projects/{project_id}/traffic")
+def stop_traffic(project_id: str, user=Depends(signed_in)):
+    with database() as db:
+        fetch_project(db, project_id, user["id"])
+        db.execute("""
+            UPDATE projects SET traffic_enabled = 0, traffic_message = NULL, agent_seen_at = NULL
+            WHERE id = ? AND owner_id = ?
+        """, (project_id, user["id"]))
+    return {"ok": True}
+
+
+@api.post("/projects/{project_id}/collector")
+def create_collector_key(project_id: str, user=Depends(signed_in)):
+    key = secrets.token_urlsafe(32)
+    with database() as db:
+        fetch_project(db, project_id, user["id"])
+        db.execute("UPDATE projects SET agent_hash = ?, agent_seen_at = NULL WHERE id = ? AND owner_id = ?",
+                   (token_hash(key), project_id, user["id"]))
+    return {"key": key}
+
+
+@api.get("/admin/users", dependencies=[Depends(admin_only)])
+def admin_users(q: str = Query(default="", max_length=48), offset: int = Query(default=0, ge=0)):
+    query = account_key(q.strip())
+    with database() as db:
+        users = db.execute("""
+            SELECT users.id, users.name, users.role, users.created_at,
+                   (SELECT COUNT(*) FROM projects WHERE owner_id = users.id) AS project_count
+            FROM users WHERE instr(users.name_key, ?) > 0
+            ORDER BY users.id DESC LIMIT 26 OFFSET ?
+        """, (query, offset)).fetchall()
+    return {"users": [dict(user) for user in users[:25]], "has_more": len(users) > 25}
+
+
+@api.get("/admin/users/{user_id}/projects", dependencies=[Depends(admin_only)])
+def admin_user_projects(user_id: int, offset: int = Query(default=0, ge=0)):
+    with database() as db:
+        user = db.execute("SELECT id, name FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is None:
+            raise HTTPException(404, "회원을 찾을 수 없습니다.")
+        projects = db.execute("""
+            SELECT id, name, url, category, group_name, status, created_at
+            FROM projects WHERE owner_id = ? ORDER BY created_at DESC, id LIMIT 26 OFFSET ?
+        """, (user_id, offset)).fetchall()
+    return {"user": dict(user), "projects": [dict(project) for project in projects[:25]],
+            "has_more": len(projects) > 25}
+
+
+@api.post("/ingest/{project_id}")
+def ingest(project_id: str, batch: TrafficBatch, request: Request):
+    token = request.headers.get("authorization", "").removeprefix("Bearer ")
+    now = int(time.time())
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = fetch_project(db, project_id)
+        if not row["agent_hash"] or not secrets.compare_digest(row["agent_hash"], token_hash(token)):
+            raise HTTPException(401, "수집 키를 확인하세요.")
+        if any(not now - 86400 * 7 <= event.occurred_at <= now + 60 for event in batch.events):
+            raise HTTPException(422, "요청 기록의 시간이 허용 범위를 벗어났습니다.")
+        added = record_events(db, project_id, [
+            (event.id, event.occurred_at, event.method, event.route.split("?")[0], event.status, event.duration_ms)
+            for event in batch.events])
+        if batch.deployment:
+            db.execute("UPDATE projects SET deploy_status = ?, deploy_at = ? WHERE id = ?",
+                       (batch.deployment, now, project_id))
+    return {"accepted": added}
+
+
+app.include_router(api)
+app.add_api_websocket_route("/api/terminal", terminal_socket)
+if os.getenv("VOMP_API_ONLY") != "1" and DIST.is_dir():
+    app.mount("/", StaticFiles(directory=DIST, html=True), name="web")
