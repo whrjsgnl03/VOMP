@@ -5,6 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#151517" />
     <meta name="description" content="프로젝트의 운영 상태를 한눈에 보는 VOMP." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b9b7ff'/%3E%3Cpath d='M6 17h5l3-9 5 16 3-7h4' fill='none' stroke='%23151517' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <script>
+      // 배포 직후에는 이전 HTML이 이미 사라진 파일을 찾을 수 있다. 새 버전을 받도록 세 번까지 다시 불러온다.
+      (function () {
+        function reload() {
+          try {
+            var tries = JSON.parse(sessionStorage.getItem('vomp-reload') || '[]').filter(function (at) { return at > Date.now() - 60000; });
+            if (tries.length >= 3) return;
+            sessionStorage.setItem('vomp-reload', JSON.stringify(tries.concat(Date.now())));
+            setTimeout(function () { location.reload(); }, 1000);
+          } catch (error) { /* 저장소를 쓸 수 없으면 반복 새로고침을 막기 위해 그대로 둔다. */ }
+        }
+        addEventListener('error', function (event) {
+          if (/^(SCRIPT|LINK)$/.test(event.target && event.target.tagName)) reload();
+        }, true);
+        addEventListener('vite:preloadError', reload);
+      })();
+    </script>
     <title>VOMP — 프로젝트 운영 콘솔</title>
   </head>
   <body>

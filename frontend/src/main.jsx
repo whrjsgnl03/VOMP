@@ -299,7 +299,8 @@ function ProjectForm({ projects, onClose, onSaved }) {
       <label>상태 확인 URL<input name="url" type="url" placeholder="https://example.com" maxLength={2048} required /></label>
       <label>상태 확인 주기 (초)<input name="interval_seconds" type="number" min={5} max={3600} defaultValue={60} required /></label>
       <ProjectLabelFields projects={projects} />
-      <details className="ssh-fields about-fields"><summary>설명과 관련 링크 (선택)</summary><AboutFields /></details>
+      {/* 이 기능이 없는 이전 서버에서는 입력한 내용이 저장되지 않으므로 숨긴다. */}
+      {(!projects?.length || projects[0].links) && <details className="ssh-fields about-fields"><summary>설명과 관련 링크 (선택)</summary><AboutFields /></details>}
       <details className="ssh-fields"><summary>SSH 접속 정보 (선택)</summary>
         <p className="muted small">지금 비워 두면 상세 화면에서 SSH 터미널을 처음 열 때 입력할 수 있습니다.</p>
         <div className="form-pair"><label>호스트<input name="ssh_host" placeholder="server.example.com" /></label><label>계정 이름<input name="ssh_user" placeholder="deploy" /></label></div>
