@@ -8,6 +8,7 @@ import ssl
 import time
 from urllib.parse import quote, urlsplit
 
+from .limits import MAX_PROJECTS
 from .storage import database
 
 LOGGER = logging.getLogger(__name__)
@@ -163,8 +164,11 @@ def claim_due():
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         projects = db.execute("""
-            SELECT id, url, probe_revision FROM projects WHERE next_check <= ? ORDER BY next_check LIMIT 8
-        """, (now,)).fetchall()
+            SELECT id, url, probe_revision FROM projects WHERE next_check <= ? AND (
+                SELECT COUNT(*) FROM projects AS older WHERE older.owner_id = projects.owner_id
+                    AND (older.created_at, older.id) < (projects.created_at, projects.id)
+            ) < ? ORDER BY next_check LIMIT 8
+        """, (now, MAX_PROJECTS)).fetchall()
         db.executemany("UPDATE projects SET next_check = ? WHERE id = ?",
                        [(now + 90, project["id"]) for project in projects])
     return projects

@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import limits
 from .monitor import resolve_addresses, reuse_server, run_monitor
 from .storage import account_key, database, initialize
 from .terminal import (
@@ -60,6 +61,8 @@ async def validation_error(_request, error):
 @app.middleware("http")
 async def browser_security(request, call_next):
     if request.url.path.startswith("/api/"):
+        if refused := limits.reject(request):
+            return refused
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.scope["path"] != "/api/page-view":
             origin = request.headers.get("origin")
             local_origin = os.getenv("VOMP_ORIGIN", "").rstrip("/") or str(request.base_url).rstrip("/")
@@ -265,7 +268,7 @@ def password_hash(password, salt):
 def limit_auth(request, scope, window, limit):
     now = int(time.time())
     bucket = now - now % window
-    client = token_hash(request.client.host if request.client else "unknown")
+    client = token_hash(limits.client_ip(request))
     with database() as db:
         db.execute("DELETE FROM auth_attempts WHERE bucket < ?", (now - 1800,))
         db.execute("""
@@ -316,6 +319,10 @@ def signed_in(request: Request):
         """, (token_hash(token), int(time.time()))).fetchone()
     if user is None:
         raise HTTPException(401, "로그인이 필요합니다.")
+    # 주소를 바꿔 가며 보내도 계정마다 다시 센다.
+    limits.check(("user", user["id"]), 600, 60)
+    if request.method not in ("GET", "HEAD"):
+        limits.check(("user-write", user["id"]), 40, 60)
     return user
 
 
@@ -361,7 +368,7 @@ def setup(data: SetupCredentials, request: Request, response: Response):
 
 @api.post("/register", status_code=201)
 def register(data: Credentials, request: Request, response: Response):
-    limit_auth(request, "register", 900, 8)
+    limit_auth(request, "register", 900, 5)
     salt = secrets.token_hex(16)
     digest = password_hash(data.password, salt)
     with database() as db:
@@ -380,7 +387,7 @@ def register(data: Credentials, request: Request, response: Response):
 
 @api.post("/login")
 def login(data: Credentials, request: Request, response: Response):
-    limit_auth(request, "login", 60, 20)
+    limit_auth(request, "login", 300, 15)
     with database() as db:
         account = db.execute("SELECT * FROM users WHERE name_key = ?", (account_key(data.name),)).fetchone()
         digest = password_hash(data.password, account["salt"] if account else "0" * 32)
@@ -499,16 +506,21 @@ def projects(user=Depends(signed_in)):
         rows = db.execute("""
             SELECT * FROM projects WHERE owner_id = ?
             ORDER BY CASE status WHEN 'down' THEN 0 WHEN 'blocked' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END,
-                     created_at DESC, name
+                     created_at DESC, name LIMIT 100
         """, (user["id"],))
         return [serialize_project(row) for row in rows]
 
 
 @api.post("/projects", status_code=201)
 def create_project(data: ProjectInput, user=Depends(signed_in)):
+    limits.check(("create", user["id"]), 10, 60)
     project_id = secrets.token_hex(8)
     now = int(time.time())
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        count = db.execute("SELECT COUNT(*) FROM projects WHERE owner_id = ?", (user["id"],)).fetchone()[0]
+        if count >= limits.MAX_PROJECTS:
+            raise HTTPException(409, f"프로젝트는 한 계정에 {limits.MAX_PROJECTS}개까지 등록할 수 있습니다.")
         db.execute("""
             INSERT INTO projects (id, name, url, interval_seconds, ssh_host, ssh_user, ssh_port,
                                   created_at, owner_id, category, group_name, ssh_terminal_url,

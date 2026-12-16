@@ -26,6 +26,11 @@ async function handle(request) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
+  // 백엔드가 방문자별로 요청 수를 셀 수 있게 주소를 전달한다. x-real-ip는 Vercel이 정한다.
+  if (process.env.VOMP_PROXY_SECRET) {
+    headers.set('x-vomp-proxy', process.env.VOMP_PROXY_SECRET);
+    headers.set('x-vomp-client', request.headers.get('x-real-ip') || '');
+  }
 
   let upstream;
   try {
