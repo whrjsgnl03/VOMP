@@ -29,6 +29,7 @@ function parseAddress(text) {
 function Setup({ project, api, onSaved, forTraffic }) {
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const backendHost = project.backend_url ? new URL(project.backend_url).hostname : '';
   const saved = project.ssh_host ? project.ssh_user + '@' + project.ssh_host + (project.ssh_port === 22 ? '' : ':' + project.ssh_port) : '';
 
   async function submit(event) {
@@ -50,8 +51,8 @@ function Setup({ project, api, onSaved, forTraffic }) {
   }
 
   return <form className="form terminal-setup" onSubmit={submit}>
-    <label>{forTraffic && project.traffic_discovery === 'cdn' ? '원본 서버 주소' : '서버 주소'}
-      <input name="address" defaultValue={forTraffic ? project.ssh_host || project.traffic_address || '' : saved}
+    <label>{forTraffic && !backendHost && project.traffic_discovery === 'cdn' ? '원본 서버 주소' : '서버 주소'}
+      <input name="address" defaultValue={forTraffic ? project.ssh_host || backendHost || project.traffic_address || '' : saved}
         maxLength={330} placeholder={forTraffic ? 'server.example.com' : 'ubuntu@203.0.113.10'}
         autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus required />
     </label>

@@ -30,6 +30,15 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
-    <script defer src="/api/page-view.js" data-vomp-project="a96a6519adb589e1" referrerpolicy="no-referrer"></script>
+    <script>
+      // 등록된 공개 주소에서만 방문을 센다. 내 컴퓨터나 미리보기 주소에서 보내면 백엔드가 거절한다.
+      if (location.hostname === 'vomp.vercel.app') {
+        var visit = document.createElement('script');
+        visit.src = '/api/page-view.js';
+        visit.dataset.vompProject = 'a96a6519adb589e1';
+        visit.referrerPolicy = 'no-referrer';
+        document.body.append(visit);
+      }
+    </script>
   </body>
 </html>

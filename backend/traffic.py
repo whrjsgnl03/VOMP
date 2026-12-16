@@ -189,7 +189,7 @@ async def enable_caddy_logs(connection, host):
             ):
                 raise TerminalError("Caddy 접속 기록을 켤 수 없습니다. 이 SSH 계정에서 Caddy 관리 API를 사용할 수 있어야 합니다.")
     if not matched:
-        raise TerminalError("등록된 도메인을 처리하는 Caddy 사이트를 찾지 못했습니다. 프로젝트 URL을 확인하세요.")
+        raise TerminalError("등록된 도메인을 처리하는 Caddy 사이트를 찾지 못했습니다. 사이트나 백엔드 주소를 확인하세요.")
     return True
 
 
@@ -240,20 +240,20 @@ async def find_source(connection, url):
     raise TerminalError("이 서버에서 Nginx, Apache, Caddy의 접속 기록을 찾지 못했습니다.")
 
 
-def set_state(project_id, revision, message, kind=None, scope=None):
+def set_state(project_id, revision, url, message, kind=None, scope=None):
     with database() as db:
         db.execute("""UPDATE projects SET traffic_message = ?, traffic_kind = COALESCE(?, traffic_kind),
                    traffic_scope = COALESCE(?, traffic_scope)
-                   WHERE id = ? AND probe_revision = ? AND traffic_enabled = 1""",
-                   (message, kind, scope, project_id, revision))
+                   WHERE id = ? AND probe_revision = ? AND COALESCE(backend_url, url) = ? AND traffic_enabled = 1""",
+                   (message, kind, scope, project_id, revision, url))
 
 
-def save(project_id, revision, events):
+def save(project_id, revision, url, events):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         project = db.execute("""SELECT traffic_since FROM projects
-                             WHERE id = ? AND probe_revision = ? AND traffic_enabled = 1""",
-                             (project_id, revision)).fetchone()
+                             WHERE id = ? AND probe_revision = ? AND COALESCE(backend_url, url) = ?
+                             AND traffic_enabled = 1""", (project_id, revision, url)).fetchone()
         if project:
             record_events(db, project_id, [event for event in events if event[1] >= project["traffic_since"]])
 
@@ -274,7 +274,7 @@ async def follow(project_id, owner_id, url, revision):
         # 터미널을 할당하면 연결이 끊길 때 서버의 tail 프로세스도 함께 종료된다.
         process = await connection.create_process(command, term_type="dumb", stderr=asyncssh.DEVNULL,
                                                   encoding="utf-8", errors="replace")
-        await asyncio.to_thread(set_state, project_id, revision, None, kind, parser.scope)
+        await asyncio.to_thread(set_state, project_id, revision, url, None, kind, parser.scope)
         events = deque(maxlen=5000)
 
         async def read():
@@ -289,7 +289,7 @@ async def follow(project_id, owner_id, url, revision):
             await asyncio.sleep(1)
             while True:
                 batch = [events.popleft() for _ in range(len(events))]
-                await asyncio.to_thread(save, project_id, revision, batch)
+                await asyncio.to_thread(save, project_id, revision, url, batch)
                 if kind == "Caddy" and time.monotonic() - checked > CADDY_CHECK_INTERVAL:
                     checked = time.monotonic()
                     await enable_caddy_logs(connection, parser.host)  # Caddy가 재시작되면 다시 켠다.
@@ -326,7 +326,7 @@ async def keep_following(project_id, owner_id, url, revision):
         if time.monotonic() - started > 60:
             delay = 5
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(set_state, project_id, revision, message)
+            await asyncio.to_thread(set_state, project_id, revision, url, message)
         await asyncio.sleep(delay)
         delay = min(delay * 2, 300)
 
@@ -334,7 +334,8 @@ async def keep_following(project_id, owner_id, url, revision):
 def enabled_sources():
     with database() as db:
         rows = db.execute("""
-            SELECT id, owner_id, url, probe_revision, ssh_host, ssh_user, ssh_port, traffic_enabled_at FROM projects
+            SELECT id, owner_id, COALESCE(backend_url, url) AS url, probe_revision, ssh_host, ssh_user, ssh_port,
+                   traffic_enabled_at FROM projects
             WHERE traffic_enabled = 1 AND ssh_host IS NOT NULL ORDER BY created_at
         """)
         ssh_sources = (tuple(row) for row in rows if not vercel_hostname(row["url"]))

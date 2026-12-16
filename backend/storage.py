@@ -150,4 +150,7 @@ def initialize():
             db.execute("ALTER TABLE incidents ADD COLUMN end_reason TEXT")
             db.execute("UPDATE projects SET traffic_auto = 0 WHERE traffic_enabled = 0 AND traffic_enabled_at IS NOT NULL")
             db.execute("PRAGMA user_version = 5")
+        if version < 6:
+            db.execute("ALTER TABLE projects ADD COLUMN backend_url TEXT")
+            db.execute("PRAGMA user_version = 6")
         db.execute("CREATE INDEX IF NOT EXISTS projects_by_owner ON projects(owner_id, created_at)")

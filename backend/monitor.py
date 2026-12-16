@@ -112,11 +112,16 @@ def record_discovery(db, project, discovery, now):
     project_id = project["id"]
     db.execute("UPDATE projects SET traffic_discovery = ?, traffic_address = ? WHERE id = ?",
                (kind, address, project_id))
-    if kind != "server" or project["traffic_enabled"] or not project["traffic_auto"]:
+    # 백엔드 주소를 따로 등록한 프로젝트는 사이트 주소로 서버를 고르지 않는다.
+    if kind != "server" or project["traffic_enabled"] or not project["traffic_auto"] or project["backend_url"]:
         return
+    reuse_server(db, project, urlsplit(project["url"]).hostname, addresses, now)
 
-    # 실제 접속에 성공해 호스트 키를 저장한 같은 회원의 서버만 재사용한다.
-    host = urlsplit(project["url"]).hostname.rstrip(".").lower()
+
+def reuse_server(db, project, host, addresses, now):
+    """실제 접속에 성공해 호스트 키를 저장한 같은 회원의 서버만 재사용한다."""
+    project_id = project["id"]
+    host = host.rstrip(".").lower()
     donors = db.execute("""
         SELECT ssh_host, ssh_user, ssh_port, private_key, public_key, host_key, verified_ip, project_id
         FROM ssh_terminals JOIN projects ON projects.id = project_id
@@ -134,11 +139,11 @@ def record_discovery(db, project, discovery, now):
             # 프로젝트마다 VOMP 키가 달라도 같은 서버다. 키 접속에 성공한 프로젝트의 키를 먼저 쓴다.
             candidates.setdefault((donor["host_key"], donor["ssh_user"], donor["ssh_port"]), donor)
     if len(candidates) != 1:
-        return
+        return False
     donor = next(iter(candidates.values()))
     pinned = db.execute("SELECT host_key FROM ssh_terminals WHERE project_id = ?", (project_id,)).fetchone()
     if pinned and pinned["host_key"] not in (None, donor["host_key"]):
-        return
+        return False
     db.execute("""
         INSERT INTO ssh_terminals (project_id, private_key, public_key, host_key, verified_ip)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET
@@ -150,6 +155,7 @@ def record_discovery(db, project, discovery, now):
             traffic_enabled = 1, traffic_enabled_at = ?, traffic_message = NULL
         WHERE id = ?
     """, (donor["ssh_host"], donor["ssh_user"], donor["ssh_port"], now, project_id))
+    return True
 
 
 def claim_due():

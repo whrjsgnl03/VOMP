@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .monitor import run_monitor
+from .monitor import resolve_addresses, reuse_server, run_monitor
 from .storage import account_key, database, initialize
 from .terminal import (
     KeyNotInstalled, TerminalError, install_command, issue_ticket, terminal_key, terminal_socket, websocket_url,
@@ -80,7 +80,7 @@ async def browser_security(request, call_next):
 
 if WEB_ORIGIN:
     app.add_middleware(CORSMiddleware, allow_origins=[WEB_ORIGIN],
-                       allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                       allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                        allow_headers=["Authorization", "Content-Type"])
 
 
@@ -176,6 +176,25 @@ def with_scheme(value):
     return "https://" + value
 
 
+def check_web_address(value):
+    value = with_scheme(value)
+    try:
+        parsed = urlsplit(value)
+        valid = (
+            parsed.scheme in ("http", "https") and parsed.hostname
+            and parsed.username is None and parsed.password is None
+            and not parsed.fragment and not any(char.isspace() or ord(char) < 32 for char in value)
+            and (parsed.port is None or parsed.port > 0)
+        )
+        if valid:
+            parsed.hostname.encode("idna")
+    except (ValueError, UnicodeError):
+        valid = False
+    if not valid:
+        raise ValueError("http:// 또는 https://로 시작하는 주소를 입력하세요.")
+    return value
+
+
 class ProjectEdit(ProjectMetadata, ProjectAbout):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1, max_length=2048)
@@ -183,19 +202,21 @@ class ProjectEdit(ProjectMetadata, ProjectAbout):
     @field_validator("url")
     @classmethod
     def validate_address(cls, value):
-        value = with_scheme(value)
-        try:
-            parsed = urlsplit(value)
-            valid = (
-                parsed.scheme in ("http", "https") and parsed.hostname
-                and parsed.username is None and parsed.password is None
-                and not parsed.fragment and not any(char.isspace() or ord(char) < 32 for char in value)
-                and (parsed.port is None or parsed.port > 0)
-            )
-        except ValueError:
-            valid = False
-        if not valid:
-            raise ValueError("http:// 또는 https://로 시작하는 주소를 입력하세요.")
+        return check_web_address(value)
+
+
+class BackendInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    url: str = Field(default="", max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def validate_address(cls, value):
+        if not value:
+            return ""
+        value = check_web_address(value)
+        if vercel_hostname(value):
+            raise ValueError("Vercel 주소에는 SSH로 접속할 수 없습니다. 백엔드 서버의 주소를 입력하세요.")
         return value
 
 
@@ -522,6 +543,10 @@ def edit_project(project_id: str, data: ProjectEdit, user=Depends(signed_in)):
                 # 경로나 http/https만 바뀌면 같은 사이트이므로 트래픽 연결과 지난 기록을 유지한다.
                 db.execute("UPDATE browser_visits SET revision = ? WHERE project_id = ? AND revision = ?",
                            (project["probe_revision"] + 1, project_id, project["probe_revision"]))
+            elif project["backend_url"]:
+                # 사이트 주소가 바뀌어도 따로 등록한 백엔드 서버의 트래픽은 그대로다.
+                db.execute("UPDATE projects SET traffic_discovery = NULL, traffic_address = NULL WHERE id = ?",
+                           (project_id,))
             else:
                 db.execute("""
                     UPDATE projects SET agent_seen_at = NULL, traffic_enabled = 0,
@@ -536,34 +561,77 @@ def edit_project(project_id: str, data: ProjectEdit, user=Depends(signed_in)):
         return serialize_project(fetch_project(db, project_id, user["id"]))
 
 
+def source_filter(project, source):
+    """Vercel 사이트와 백엔드 서버의 요청을 구분하는 조건. Vercel Drain 기록의 ID는 vercel-로 시작한다."""
+    if not project["backend_url"]:
+        return ""
+    if not vercel_hostname(project["url"]):
+        return " AND 0" if source == "web" else ""
+    return " AND event_id LIKE 'vercel-%'" if source == "web" else " AND event_id NOT LIKE 'vercel-%'"
+
+
+def describe_source(db, row, project, source, now):
+    """화면에서 고른 출처의 수집 상태를 구한다."""
+    if not vercel_hostname(row["url"]):
+        return
+    if source == "server":
+        seen = db.execute("SELECT MAX(seen_at) FROM collector_heartbeats WHERE project_id = ?",
+                          (row["id"],)).fetchone()[0] if row["traffic_enabled"] else None
+        project["agent_seen_at"] = seen
+        project["agent_state"] = ("live" if seen and seen >= now - 45 else
+                                  "offline" if row["traffic_enabled"] else "unconfigured")
+    elif row["backend_url"]:
+        seen = db.execute("SELECT MAX(occurred_at) FROM requests WHERE project_id = ?" + source_filter(row, source),
+                          (row["id"],)).fetchone()[0]
+        project["agent_seen_at"] = seen
+        project["agent_state"] = ("live" if seen and seen >= now - 45 else
+                                  "offline" if row["agent_hash"] else "unconfigured")
+
+
 @api.get("/projects/{project_id}")
-def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", user=Depends(signed_in)):
+def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60",
+                   source: Literal["web", "server"] | None = None, user=Depends(signed_in)):
     now = int(time.time())
     step = {"15": 30, "60": 120, "360": 720}[window]
     end = now - now % step + step
     start = end - int(window) * 60
     with database() as db:
-        project = serialize_project(fetch_project(db, project_id, user["id"]))
+        row = fetch_project(db, project_id, user["id"])
+        project = serialize_project(row)
+        source = source or ("web" if not row["backend_url"] and (
+            vercel_hostname(row["url"]) or row["traffic_discovery"] == "hosted") else "server")
+        only = source_filter(row, source)
+        describe_source(db, row, project, source, now)
         incidents = db.execute("""
             SELECT id, started_at, resolved_at, end_reason FROM incidents WHERE project_id = ?
             ORDER BY started_at DESC LIMIT 50
         """, (project_id,)).fetchall()
-        samples = db.execute("""
+        samples = db.execute(f"""
             SELECT occurred_at - occurred_at % ? AS bucket, COUNT(*) AS requests,
                    SUM(status >= 500) AS errors, ROUND(AVG(duration_ms)) AS latency_ms
-            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ?
+            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ? {only}
             GROUP BY bucket
         """, (step, project_id, max(start, project["traffic_since"]), end)).fetchall()
+        routes = db.execute(f"""
+            SELECT method, route, COUNT(*) AS requests, SUM(status >= 500) AS errors,
+                   ROUND(AVG(duration_ms)) AS latency_ms
+            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ? {only}
+            GROUP BY method, route ORDER BY requests DESC, route LIMIT 8
+        """, (project_id, max(start, project["traffic_since"]), end)).fetchall()
         heartbeats = db.execute("""
             SELECT DISTINCT seen_at - seen_at % ? AS bucket FROM collector_heartbeats
             WHERE project_id = ? AND seen_at >= ? AND seen_at < ?
         """, (step, project_id, max(start, project["traffic_since"]), end)).fetchall()
-        recent = db.execute("""
-            SELECT COUNT(*) FROM requests WHERE project_id = ? AND occurred_at >= ?
+        if source == "web" and row["backend_url"]:
+            heartbeats = []  # 이 신호는 백엔드 서버에서 온 것이다.
+        recent = db.execute(f"""
+            SELECT COUNT(*) FROM requests WHERE project_id = ? AND occurred_at >= ? {source_filter(row, "server")}
         """, (project_id, max(now - 3600, project["traffic_since"]))).fetchone()[0]
         visits = db.execute("""
             SELECT SUM(visits) FROM browser_visits WHERE project_id = ? AND revision = ? AND minute >= ?
         """, (project_id, project["probe_revision"], (now - 3600) // 60)).fetchone()[0]
+        first_visit = db.execute("SELECT MIN(minute) FROM browser_visits WHERE project_id = ? AND revision = ?",
+                                 (project_id, project["probe_revision"])).fetchone()[0]
         browser_samples = db.execute("""
             SELECT (minute * 60) - (minute * 60) % ? AS bucket, SUM(visits) AS visits
             FROM browser_visits WHERE project_id = ? AND revision = ? AND minute >= ? AND minute < ?
@@ -584,9 +652,16 @@ def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", u
             "latency_ms": sample["latency_ms"] if sample else None,
         })
     visits_by_time = {row["bucket"]: row["visits"] for row in browser_samples}
-    return {"project": project, "incidents": [dict(row) for row in incidents], "series": series,
-            "visit_series": [{"start": row["start"], "end": row["end"], "requests": visits_by_time.get(row["start"])}
-                             for row in series]}
+
+    def visit_count(item):
+        # 첫 방문을 받은 뒤의 빈 구간은 방문이 없었던 시간이다.
+        started = first_visit is not None and item["end"] > first_visit * 60
+        return visits_by_time.get(item["start"], 0 if started else None)
+
+    return {"project": project, "incidents": [dict(row) for row in incidents], "series": series, "source": source,
+            "routes": [dict(row) for row in routes],
+            "visit_series": [{"start": item["start"], "end": item["end"], "requests": visit_count(item)}
+                             for item in series]}
 
 
 @api.delete("/projects/{project_id}")
@@ -599,14 +674,16 @@ def delete_project(project_id: str, user=Depends(signed_in)):
 
 
 @api.get("/projects/{project_id}/logs")
-def project_logs(project_id: str, start: int = Query(ge=0), end: int = Query(ge=0), user=Depends(signed_in)):
+def project_logs(project_id: str, start: int = Query(ge=0), end: int = Query(ge=0),
+                 source: Literal["web", "server"] = "server", errors: bool = False, user=Depends(signed_in)):
     if not 0 < end - start <= 3600:
         raise HTTPException(422, "한 시간 이내의 로그 구간을 선택하세요.")
     with database() as db:
-        fetch_project(db, project_id, user["id"])
-        rows = db.execute("""
+        only = source_filter(fetch_project(db, project_id, user["id"]), source)
+        rows = db.execute(f"""
             SELECT occurred_at, method, route, status, duration_ms
-            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ?
+            FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ? {only}
+                {"AND status >= 500" if errors else ""}
             ORDER BY occurred_at DESC, rowid DESC LIMIT 100
         """, (project_id, start, end))
         return [dict(row) for row in rows]
@@ -678,16 +755,49 @@ def open_terminal(project_id: str, user=Depends(signed_in)):
             "command": install_command(key["public_key"])}
 
 
+@api.put("/projects/{project_id}/backend")
+def save_backend(project_id: str, data: BackendInput, user=Depends(signed_in)):
+    """사이트와 따로 운영하는 백엔드 서버의 주소를 저장한다. 이미 접속해 본 서버면 바로 수집을 시작한다."""
+    addresses = []
+    host = urlsplit(data.url).hostname if data.url else None
+    if host:
+        with suppress(OSError, UnicodeError, ValueError):
+            addresses = resolve_addresses(host, 443)
+    now = int(time.time())
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        project = fetch_project(db, project_id, user["id"])
+        reads_site = not vercel_hostname(project["url"]) and project["traffic_discovery"] != "hosted"
+        before = project["backend_url"] or (project["url"] if reads_site else None)
+        after = data.url or (project["url"] if reads_site else None)
+        db.execute("UPDATE projects SET backend_url = ? WHERE id = ?", (data.url or None, project_id))
+        if before and not (after and same_hostname(before, after)):
+            # 다른 서버의 지난 요청이 새 서버의 그래프에 섞이지 않게 한다.
+            db.execute("""
+                UPDATE projects SET agent_seen_at = NULL, traffic_enabled = 0, traffic_kind = NULL,
+                    traffic_scope = NULL, traffic_message = NULL, traffic_since = ? WHERE id = ?
+            """, (now, project_id))
+            db.execute("DELETE FROM collector_heartbeats WHERE project_id = ?", (project_id,))
+        project = dict(fetch_project(db, project_id, user["id"]))
+        if host and not project["traffic_enabled"]:
+            key = db.execute("SELECT host_key FROM ssh_terminals WHERE project_id = ?", (project_id,)).fetchone()
+            if not key or not key["host_key"]:
+                project["ssh_host"] = None  # 한 번도 접속하지 못한 주소는 무시한다.
+            reuse_server(db, project, host, addresses, now)
+        return serialize_project(fetch_project(db, project_id, user["id"]))
+
+
 @api.post("/projects/{project_id}/traffic")
 async def start_traffic(project_id: str, user=Depends(signed_in)):
     with database() as db:
         project = fetch_project(db, project_id, user["id"])
-    if vercel_hostname(project["url"]):
-        raise HTTPException(409, "Vercel 프로젝트는 트래픽 설정에서 로그 전송을 연결하세요.")
+    address = project["backend_url"] or project["url"]
+    if vercel_hostname(address):
+        raise HTTPException(409, "백엔드 서버 주소를 먼저 입력하세요.")
     if not project["ssh_host"]:
         raise HTTPException(409, "서버 주소를 먼저 입력하세요.")
     try:
-        kind = await asyncio.wait_for(check_source(project_id, user["id"], project["url"]), timeout=17)
+        kind = await asyncio.wait_for(check_source(project_id, user["id"], address), timeout=17)
     except KeyNotInstalled as error:
         raise HTTPException(409, str(error)) from error
     except TerminalError as error:
@@ -697,8 +807,8 @@ async def start_traffic(project_id: str, user=Depends(signed_in)):
     with database() as db:
         updated = db.execute("""
             UPDATE projects SET traffic_enabled = 1, traffic_auto = 1, traffic_enabled_at = ?, traffic_kind = ?, traffic_message = NULL
-            WHERE id = ? AND owner_id = ? AND probe_revision = ?
-        """, (int(time.time()), kind, project_id, user["id"], project["probe_revision"]))
+            WHERE id = ? AND owner_id = ? AND probe_revision = ? AND COALESCE(backend_url, url) = ?
+        """, (int(time.time()), kind, project_id, user["id"], project["probe_revision"], address))
         if not updated.rowcount:
             raise HTTPException(409, "프로젝트 주소가 변경되었습니다. 다시 연결하세요.")
     return {"kind": kind}

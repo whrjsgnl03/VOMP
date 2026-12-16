@@ -449,7 +449,7 @@ function isVercelProject(project) {
   }
 }
 
-function Collector({ project, onClose, onChanged }) {
+function Collector({ project, source, onClose, onChanged, onBackendSaved, onLogin }) {
   const [key, setKey] = useState('');
   const [vercelEndpoint, setVercelEndpoint] = useState('');
   const [pending, setPending] = useState(false);
@@ -469,7 +469,7 @@ function Collector({ project, onClose, onChanged }) {
   }
 
   const endpoint = (API_ORIGIN || window.location.origin) + '/api/ingest/' + project.id;
-  if (isVercelProject(project)) return <Modal title="Vercel 트래픽 연결" onClose={onClose}>
+  if (isVercelProject(project) && source !== 'server') return <Modal title="Vercel 트래픽 연결" onClose={onClose}>
     <div className="form">
       <p>Vercel 요청 로그를 VOMP로 보내면 요청 수와 5xx 오류율이 표시됩니다.</p>
       <p className="muted small">Vercel Log Drains는 Pro·Enterprise에서 제공됩니다. Hobby에서는 앱 코드에서 직접 수집 API로 기록을 보낼 수 있습니다.</p>
@@ -495,7 +495,13 @@ function Collector({ project, onClose, onChanged }) {
         {project.traffic_kind === 'Nginx' || project.traffic_kind === 'Apache'
           ? <p className="muted small">{project.traffic_kind} 기본 기록에는 응답시간이 없어 요청 수와 오류율만 표시될 수 있습니다.</p> : null}
         <button className="button secondary" type="button" disabled={pending} onClick={() => request('DELETE', '/traffic', onClose)}>트래픽 연결 끊기</button>
+      </> : project.backend_url ? <>
+        <p>백엔드 트래픽 수집이 꺼져 있습니다.</p>
+        <button className="button secondary" type="button" onClick={onLogin}>트래픽 연결</button>
       </> : <p className="muted">직접 만든 수집 프로그램에서 기록을 보낼 때만 아래 설정이 필요합니다.</p>}
+      <details className="ssh-fields" open={Boolean(project.backend_url)}><summary>백엔드 서버 주소</summary>
+        <BackendForm project={project} onSaved={onBackendSaved} />
+      </details>
       <details className="ssh-fields"><summary>수집 API 직접 사용 (고급)</summary>
         <label>수집 API 주소<input value={endpoint} readOnly onFocus={(event) => event.target.select()} /></label>
         {key ? <div className="key-result"><label>수집 키<input value={key} readOnly onFocus={(event) => event.target.select()} /></label>
@@ -508,27 +514,62 @@ function Collector({ project, onClose, onChanged }) {
   </Modal>;
 }
 
-function TrafficChart({ series, metric, selected, onSelect, unit }) {
-  const hasData = series.some((item) => item[metric] !== null);
-  const max = Math.max(1, ...series.map((item) => item[metric] || 0));
+// 세로축의 가운데 눈금도 정수가 되는 값으로 올린다.
+function axisMax(value) {
+  const scale = 10 ** Math.floor(Math.log10(Math.max(value, 1)));
+  return [2, 4, 6, 10, 20].map((step) => step * scale).find((step) => step >= value);
+}
+
+function TrafficChart({ series, metric, selected, onSelect, unit, label }) {
+  const [hovered, setHovered] = useState(null);
+  const values = series.map((item) => item[metric]);
+  const hasData = values.some((value) => value != null);
+  const max = axisMax(Math.max(0, ...values));
+  const y = (value) => 100 - value / max * 100;
+  // 기록이 없는 구간은 0으로 잇지 않고 선을 끊는다.
+  const lines = [];
+  values.forEach((value, index) => {
+    if (value == null) return;
+    if (index && values[index - 1] != null) lines.at(-1).push(index);
+    else lines.push([index]);
+  });
+  const points = (line) => line.map((index) => (index + 0.5) + ',' + y(values[index])).join(' ');
+  const shown = hovered != null && series[hovered];
+
   return <div className="chart">
     <div className="chart-main">
       <div className="chart-axis" aria-hidden="true"><span>{max.toLocaleString()}</span><span>{(max / 2).toLocaleString()}</span><span>0</span></div>
-      <div className="chart-plot">
+      <div className="chart-plot" onPointerLeave={() => setHovered(null)}>
         {!hasData && <span className="chart-message">이 기간에 표시할 지표가 없습니다.</span>}
+        <svg className="chart-line" viewBox={'0 0 ' + series.length + ' 100'} preserveAspectRatio="none" aria-hidden="true">
+          {lines.filter((line) => line.length > 1).map((line) => <g key={line[0]}>
+            <polygon points={(line[0] + 0.5) + ',100 ' + points(line) + ' ' + (line.at(-1) + 0.5) + ',100'} />
+            {line.at(-1) === series.length - 1 ? <>
+              <polyline points={points(line.slice(0, -1))} />
+              <polyline className="chart-counting" points={points(line.slice(-2))} />
+            </> : <polyline points={points(line)} />}
+          </g>)}
+        </svg>
         <div className="chart-columns">
-          {series.map((item) => {
-            const value = item[metric];
+          {series.map((item, index) => {
+            const value = values[index];
             const active = selected?.start === item.start;
-            return <button key={item.start} className={'chart-column' + (active ? ' selected' : '')}
-              aria-pressed={onSelect ? active : undefined}
-              tabIndex={onSelect ? undefined : -1}
-              title={time(item.start) + ' · ' + (value === null ? '지표 없음' : value.toLocaleString() + unit)}
-              aria-label={onSelect ? time(item.start) + ' 로그 보기' : undefined} onClick={onSelect ? () => onSelect(item) : undefined}>
-              {value !== null && <span className="bar" style={{ height: Math.max(2, value / max * 100) + '%' }} />}
+            const alone = value != null && values[index - 1] == null && values[index + 1] == null;
+            const text = time(item.start) + ' · ' + (value == null ? '지표 없음' : value.toLocaleString() + unit);
+            return <button key={item.start} type="button" className={'chart-column' + (active ? ' selected' : '')}
+              aria-pressed={onSelect ? active : undefined} tabIndex={onSelect ? undefined : -1}
+              aria-label={text + (onSelect ? ', 로그 보기' : '')}
+              onPointerEnter={() => setHovered(index)} onFocus={() => setHovered(index)} onBlur={() => setHovered(null)}
+              onClick={onSelect ? () => onSelect(item) : undefined}>
+              {value != null && (alone || active || hovered === index) && <span className="chart-dot" style={{ top: y(value) + '%' }} />}
             </button>;
           })}
         </div>
+        {shown && <div className="chart-tip" aria-hidden="true"
+          style={hovered < series.length / 2 ? { left: (hovered + 1) / series.length * 100 + '%' } : { right: (1 - hovered / series.length) * 100 + '%' }}>
+          <strong>{values[hovered] == null ? '지표 없음' : values[hovered].toLocaleString() + ' ' + unit}</strong>
+          <span>{time(shown.start)}–{time(shown.end)} {label}{hovered === series.length - 1 && ' (집계 중)'}</span>
+        </div>}
       </div>
     </div>
     <div className="chart-time" aria-hidden="true">{[0, 0.25, 0.5, 0.75, 1].map((part) =>
@@ -536,22 +577,86 @@ function TrafficChart({ series, metric, selected, onSelect, unit }) {
   </div>;
 }
 
-function Logs({ projectId, selected }) {
-  const path = selected ? '/projects/' + projectId + '/logs?start=' + selected.start + '&end=' + selected.end : null;
+function TopRoutes({ routes }) {
+  if (!routes?.length) return null;
+  return <div className="top-routes">
+    <h3>요청이 많은 경로</h3>
+    <div className="table-scroll"><table className="logs-table"><thead><tr>
+      <th>경로</th><th>요청 수</th><th>5xx</th><th>평균 응답시간</th></tr></thead>
+      <tbody>{routes.map((item) => <tr key={item.method + item.route}>
+        <td><code>{item.method} {item.route}</code></td><td className="tabular">{item.requests.toLocaleString()}건</td>
+        <td className={'tabular' + (item.errors ? ' text-danger' : '')}>{item.errors.toLocaleString()}건</td>
+        <td className="tabular">{item.latency_ms == null ? '—' : item.latency_ms.toLocaleString() + ' ms'}</td></tr>)}</tbody></table></div>
+  </div>;
+}
+
+// 사이트와 따로 운영하는 백엔드 서버의 주소를 저장하고 연결한다.
+function BackendForm({ project, onSaved }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+
+  async function save(url) {
+    setPending(true);
+    setError('');
+    try {
+      onSaved(await api('/projects/' + project.id + '/backend', { method: 'PUT', body: JSON.stringify({ url }) }));
+    } catch (failure) {
+      setError(failure.status === 404 && failure.message === 'Not Found'
+        ? '서버 업데이트가 아직 끝나지 않아 백엔드 주소를 저장할 수 없습니다.' : failure.message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <form className="form backend-form" onSubmit={(event) => {
+    event.preventDefault();
+    const value = new FormData(event.currentTarget).get('backend').trim();
+    if (value) save(projectUrl(value));
+    else setError('백엔드 주소를 입력하세요.');
+  }}>
+    <label>백엔드 주소<input name="backend" inputMode="url" autoCapitalize="none" spellCheck={false} maxLength={2048}
+      placeholder="api.example.com" defaultValue={project.backend_url || ''} required /></label>
+    <p className="muted small">API 요청을 받는 주소를 입력하세요. 서버에 SSH로 접속해 Nginx·Apache·Caddy 접속 기록을 읽습니다. Caddy에 접속 기록이 꺼져 있으면 실행 중인 설정에서 켭니다.</p>
+    <ErrorText message={error} />
+    <div className="traffic-actions"><button className="button primary" disabled={pending}>{pending ? '연결 중…' : project.backend_url ? '주소 저장하고 연결' : '백엔드 연결'}</button>
+      {project.backend_url && <button type="button" className="button secondary" disabled={pending} onClick={() => save('')}>주소 지우기</button>}</div>
+  </form>;
+}
+
+function Logs({ projectId, selected, source }) {
+  const [errorsOnly, setErrorsOnly] = useState(false);
+  const path = selected ? '/projects/' + projectId + '/logs?start=' + selected.start + '&end=' + selected.end
+    + '&source=' + source + (errorsOnly ? '&errors=true' : '') : null;
   const { data, error } = useLive(path, 4000);
   return <section className="panel detail-panel logs-panel" aria-labelledby="logs-title">
     <div className="section-heading"><h2 id="logs-title"><Terminal size={18} /> 요청 로그</h2>
-      {selected && <span className="muted small">{time(selected.start, true)} – {time(selected.end)}</span>}</div>
+      {selected && <div className="traffic-actions"><span className="muted small">{time(selected.start, true)} – {time(selected.end)}</span>
+        <div className="filters" aria-label="로그 종류">{[[false, '전체'], [true, '5xx만']].map(([value, label]) =>
+          <button key={label} aria-pressed={errorsOnly === value} onClick={() => setErrorsOnly(value)}>{label}</button>)}</div></div>}</div>
     <ErrorText message={error?.message} />
     {!selected && <p className="muted panel-message">차트에서 시간대를 선택하면 해당 구간의 로그가 표시됩니다.</p>}
     {selected && !error && !data && <p className="muted panel-message">로그를 불러오는 중입니다.</p>}
-    {data?.length === 0 && <p className="muted panel-message">선택한 시간대에 저장된 요청 로그가 없습니다.</p>}
+    {data?.length === 0 && <p className="muted panel-message">{errorsOnly ? '선택한 시간대에 5xx 오류가 없습니다.' : '선택한 시간대에 저장된 요청 로그가 없습니다.'}</p>}
     {data?.length > 0 && <div className="table-scroll"><table className="logs-table"><thead><tr>
       <th>시간</th><th>요청</th><th>HTTP 상태</th><th>응답시간</th></tr></thead>
       <tbody>{data.map((log, index) => <tr key={index}><td className="muted tabular">{time(log.occurred_at, true)}</td>
         <td><code>{log.method} {log.route}</code></td><td><span className={log.status >= 500 ? 'text-danger' : ''}>{log.status}</span></td>
         <td className="tabular">{log.duration_ms == null ? '—' : log.duration_ms.toLocaleString() + ' ms'}</td></tr>)}</tbody></table></div>}
   </section>;
+}
+
+// 고른 기간 전체의 요청 수, 오류율, 평균 응답시간을 구한다.
+function summarize(series) {
+  const measured = series.filter((item) => item.requests !== null);
+  if (!measured.length) return null;
+  const sum = (items, value) => items.reduce((total, item) => total + value(item), 0);
+  const requests = sum(measured, (item) => item.requests);
+  const timed = measured.filter((item) => item.latency_ms !== null);
+  return {
+    requests,
+    error_rate: requests ? Math.round(sum(measured, (item) => item.requests * (item.error_rate || 0)) / requests * 100) / 100 : null,
+    latency_ms: timed.length ? Math.round(sum(timed, (item) => item.requests * item.latency_ms) / sum(timed, (item) => item.requests)) : null,
+  };
 }
 
 function Detail({ id, projects, onBack, onChange }) {
@@ -562,7 +667,14 @@ function Detail({ id, projects, onBack, onChange }) {
   const [notice, setNotice] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [trafficError, setTrafficError] = useState('');
-  const { data, error, refresh } = useLive('/projects/' + id + '?window=' + windowSize, 4000);
+  const [view, setView] = useState('');
+  const [serverProject, setServerProject] = useState(null);
+  const live = useLive('/projects/' + id + '?window=' + windowSize + (view && '&source=' + view), 4000);
+  const { error, refresh } = live;
+  // 조회 기간을 바꾸는 동안 이전 화면을 유지해야 펼쳐 둔 트래픽 칸이 닫히지 않는다.
+  const latest = useRef(null);
+  if (live.data) latest.current = live.data;
+  const data = latest.current?.project.id === id ? latest.current : null;
 
   if (!data) return <>
     <button className="back-link" onClick={onBack}><ArrowLeft size={17} /> 운영 현황</button>
@@ -576,21 +688,30 @@ function Detail({ id, projects, onBack, onChange }) {
   const snippet = '<script defer src="' + base + '/api/page-view.js" data-vomp-project="' + project.id
     + '" referrerpolicy="no-referrer"></script>';
   const activeMetric = METRICS.find((item) => item.key === metric);
-  const current = [...data.series].reverse().find((item) => item.requests !== null);
+  const current = summarize(data.series);
   const duration = windowSize === 15 ? '30초' : windowSize === 60 ? '2분' : '12분';
   const sourceMessage = trafficError || project.traffic_message;
-  const showServerTraffic = !hosted || project.agent_seen_at || current;
+  const source = data.source || (hosted || isVercel ? 'web' : 'server');
+  const separate = hosted || isVercel;  // 화면과 서버가 따로 있는 프로젝트
+  const onServer = source === 'server';
+  const showServerTraffic = onServer ? !separate || project.backend_url : !hosted || project.agent_seen_at || current;
 
   function changed() {
     refresh();
     onChange();
   }
 
+  function backendSaved(saved) {
+    changed();
+    setSelected(null);
+    setTrafficError('');
+    setView(saved.backend_url || !separate ? 'server' : 'web');
+    setServerProject(saved);
+    // 이미 접속해 본 서버면 바로 연결된다. 처음 쓰는 서버만 로그인 창을 연다.
+    setModal(saved.backend_url && !saved.traffic_enabled ? 'server' : '');
+  }
+
   async function startTraffic() {
-    if (isVercel) {
-      setModal('collector');
-      return;
-    }
     setModal('');
     setTrafficError('');
     setConnecting(true);
@@ -658,38 +779,43 @@ function Detail({ id, projects, onBack, onChange }) {
       <div className="section-heading"><h2 id="traffic-title"><Activity size={19} /> 트래픽</h2>
         <div className="traffic-actions">
           <span className={'pill ' + (project.agent_state === 'live' ? 'green' : 'gray')}><i />
-            {project.agent_state === 'live' ? '수집 중' : isVercel ? (project.agent_seen_at ? '최근 로그 수신 ' + time(project.agent_seen_at) : 'Vercel 로그 대기') : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
+            {project.agent_state === 'live' ? '수집 중' : isVercel && !onServer ? (project.agent_seen_at ? '최근 로그 수신 ' + time(project.agent_seen_at) : 'Vercel 로그 대기') : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
           <button className="button secondary compact" onClick={() => setModal('collector')}><Settings2 size={15} />트래픽 설정</button>
         </div>
       </div>
-      <div className="chart-toolbar"><span className="muted small">{duration} 단위</span>
+      {separate && <div className="filters source-tabs" aria-label="트래픽 종류">{[['web', '웹사이트'], ['server', '백엔드 서버']].map(([key, label]) =>
+        <button key={key} aria-pressed={(view || source) === key} onClick={() => { setSelected(null); setView(key); }}>{label}</button>)}</div>}
+      {onServer && separate && !project.backend_url && <BackendForm project={project} onSaved={backendSaved} />}
+      {onServer && project.backend_url && <p className="muted small backend-address"><Server size={14} />{project.backend_url}</p>}
+      {(!onServer || showServerTraffic) && <div className="chart-toolbar"><span className="muted small">{duration} 단위</span>
         <div className="filters" aria-label="조회 기간">{[[15, '15분'], [60, '1시간'], [360, '6시간']].map(([size, label]) =>
           <button key={size} aria-pressed={windowSize === size} onClick={() => { setSelected(null); setWindowSize(size); }}>{label}</button>)}</div>
-      </div>
+      </div>}
       {showServerTraffic && <><div className="metric-tabs" aria-label="트래픽 지표">
         {METRICS.map(({ key, label, unit, icon: Icon }) => <button key={key} onClick={() => setMetric(key)} aria-pressed={metric === key}>
           <span><Icon size={16} />{label}</span><strong>{current?.[key] != null ? current[key].toLocaleString() + ' ' + unit : '—'}</strong>
         </button>)}
       </div>
-      {!isVercel && <ErrorText message={sourceMessage} />}
-      {project.traffic_scope === 'server' && <p className="muted small">서버 전체 요청 · 이 기록에서 사이트별 요청을 구분할 수 없습니다.</p>}
-      {project.traffic_scope === 'domain' && <p className="muted small">등록한 도메인의 서버 요청</p>}
-      {!hosted && project.traffic_enabled && sourceMessage?.match(/다시 로그인|SSH 서버에 연결|서버 주소를 찾지/) &&
+      {onServer && <ErrorText message={sourceMessage} />}
+      {onServer && project.traffic_scope === 'server' && <p className="muted small">서버 전체 요청 · 이 기록에서 사이트별 요청을 구분할 수 없습니다.</p>}
+      {onServer && project.traffic_scope === 'domain' && <p className="muted small">등록한 도메인의 서버 요청</p>}
+      {onServer && Boolean(project.traffic_enabled) && sourceMessage?.match(/다시 로그인|SSH 서버에 연결|서버 주소를 찾지/) &&
         <button className="button secondary compact" onClick={() => setModal('server')}>SSH 다시 로그인</button>}
-      {isVercel && !hosted && !project.agent_seen_at && !current ? <div className="traffic-empty">
+      {isVercel && !onServer && !hosted && !project.agent_seen_at && !current ? <div className="traffic-empty">
         <p>Vercel에서 아직 요청 로그를 받지 못했습니다.</p>
         <button className="button primary" onClick={() => setModal('collector')}><Activity size={17} />Vercel 트래픽 설정</button>
         <small className="muted">위의 HTTP 상태는 VOMP가 보낸 접속 확인 요청의 결과입니다.</small>
       </div> :
-      !hosted && project.agent_state === 'unconfigured' ? <div className="traffic-empty">
-        <p>{project.traffic_discovery === 'cdn' ? 'CDN 뒤에 있는 원본 서버 주소를 입력하세요.'
+      onServer && project.agent_state === 'unconfigured' ? <div className="traffic-empty">
+        <p>{project.backend_url ? '백엔드 서버에 한 번 로그인하면 접속 기록을 읽기 시작합니다.' : project.traffic_discovery === 'cdn' ? 'CDN 뒤에 있는 원본 서버 주소를 입력하세요.'
           : project.traffic_discovery === 'unavailable' ? '사이트의 서버 주소를 확인할 수 없습니다. 실제 서버 주소를 입력하세요.'
           : project.traffic_address ? '찾은 서버에 한 번 로그인하면 접속 기록을 읽기 시작합니다.'
           : '서버의 접속 기록을 읽으려면 SSH 서버에 로그인하세요.'}</p>
         <button className="button primary" disabled={connecting} onClick={() => setModal('server')}><Activity size={17} />{connecting ? '서버 확인 중…' : '트래픽 연결'}</button>
         <small className="muted">Nginx·Apache·Caddy 서버를 지원합니다. Caddy는 실행 중인 설정에서 접속 기록을 켭니다.</small>
-      </div> : <TrafficChart series={data.series} metric={metric} unit={activeMetric.unit} selected={selected} onSelect={setSelected} />}</>}
-      {hosted && <div className="browser-traffic">
+      </div> : <><TrafficChart series={data.series} metric={metric} unit={activeMetric.unit} label={activeMetric.label} selected={selected} onSelect={setSelected} />
+        <TopRoutes routes={data.routes} /></>}</>}
+      {hosted && !onServer && <div className="browser-traffic">
         <h3>브라우저 페이지 방문</h3>
         <p className="muted small">사이트의 HTML에 이 스크립트를 넣으세요. 이 방문 수는 브라우저가 보낸 값이라 위조될 수 있습니다.</p>
         <div className="visit-snippet"><input aria-label="방문 수집 스크립트" readOnly value={snippet} onFocus={(event) => event.target.select()} />
@@ -697,19 +823,20 @@ function Detail({ id, projects, onBack, onChange }) {
         {project.recent_visits != null ? <p>최근 1시간 {project.recent_visits.toLocaleString()}회</p>
           : <p className="muted small">아직 페이지 방문 신호를 받지 못했습니다.</p>}
         {data.visit_series?.some((item) => item.requests != null) && <TrafficChart series={data.visit_series}
-          metric="requests" unit="회" selected={null} />}
+          metric="requests" unit="회" label="방문" selected={null} />}
       </div>}
     </section>
-    {showServerTraffic && <Logs projectId={id} selected={selected} />}
+    {showServerTraffic && <Logs projectId={id} selected={selected} source={source} />}
 
     </details></div>
     {modal === 'edit' && <ProjectForm project={project} projects={projects} onClose={() => setModal('')} onSaved={() => {
       changed(); setModal(''); setNotice('프로젝트를 저장했습니다.'); setSelected(null);
     }} />}
-    {modal === 'server' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} onReady={startTraffic} /></Suspense>}
+    {modal === 'server' && <Suspense fallback={null}><TerminalWindow project={serverProject || project} api={api} onClose={() => { setModal(''); setServerProject(null); }} onChanged={() => { setServerProject(null); changed(); }} onReady={startTraffic} /></Suspense>}
     {modal === 'terminal' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} /></Suspense>}
     {modal === 'delete' && <DeleteProject project={project} onClose={() => setModal('')} onDeleted={() => { onChange(); onBack(); }} />}
-    {modal === 'collector' && <Collector project={project} onClose={() => setModal('')} onChanged={changed} />}
+    {modal === 'collector' && <Collector project={project} source={source} onClose={() => setModal('')} onChanged={changed}
+      onBackendSaved={backendSaved} onLogin={() => setModal('server')} />}
   </>;
 }
 
