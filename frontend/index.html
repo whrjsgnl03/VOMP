@@ -18,7 +18,9 @@
           } catch (error) { /* 저장소를 쓸 수 없으면 반복 새로고침을 막기 위해 그대로 둔다. */ }
         }
         addEventListener('error', function (event) {
-          if (/^(SCRIPT|LINK)$/.test(event.target && event.target.tagName)) reload();
+          // 방문 스크립트가 차단돼도 화면은 정상이므로 빌드 파일만 확인한다.
+          var file = event.target && (event.target.src || event.target.href);
+          if (/\/(assets|src)\//.test(file || '')) reload();
         }, true);
         addEventListener('vite:preloadError', reload);
       })();
@@ -28,5 +30,6 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
+    <script defer src="/api/page-view.js" data-vomp-project="a96a6519adb589e1" referrerpolicy="no-referrer"></script>
   </body>
 </html>
