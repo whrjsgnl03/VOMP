@@ -537,8 +537,18 @@ function CopyButton({ value, label = '복사' }) {
   </button>;
 }
 
+function isVercelProject(project) {
+  if (project.traffic_provider === 'vercel') return true;
+  try {
+    return new URL(project.url).hostname.replace(/\.$/, '').endsWith('.vercel.app');
+  } catch {
+    return false;
+  }
+}
+
 function Collector({ project, onClose, onChanged }) {
   const [key, setKey] = useState('');
+  const [vercelEndpoint, setVercelEndpoint] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
 
@@ -556,6 +566,25 @@ function Collector({ project, onClose, onChanged }) {
   }
 
   const endpoint = (API_ORIGIN || window.location.origin) + '/api/ingest/' + project.id;
+  if (isVercelProject(project)) return <Modal title="Vercel 트래픽 연결" onClose={onClose}>
+    <div className="form">
+      <p>Vercel 요청 로그를 VOMP로 보내면 요청 수와 5xx 오류율이 표시됩니다.</p>
+      <p className="muted small">Vercel Log Drains는 Pro·Enterprise에서 제공됩니다. Hobby에서는 앱 코드에서 직접 수집 API로 기록을 보낼 수 있습니다.</p>
+      {key ? <div className="key-result">
+        <label>앱에서 직접 전송할 수집 API 주소<input value={endpoint} readOnly /></label>
+        {vercelEndpoint && <label>Log Drain 주소<input value={vercelEndpoint} readOnly /></label>}
+        <label>인증 헤더<input value={'Authorization: Bearer ' + key} type="password" readOnly /></label>
+        <CopyButton value={'Authorization: Bearer ' + key} label="인증 헤더 복사" />
+        <p className="muted small">주소에 인증값을 붙이지 말고 전송 설정의 헤더로 추가하세요.</p>
+      </div> : <button className="button primary" type="button" disabled={pending} onClick={() => request('POST', '/collector', (result) => {
+        setKey(result.key);
+        setVercelEndpoint(result.vercel_endpoint || '');
+      })}>{project.agent_state === 'unconfigured' ? '수집 키 발급' : '수집 키 재발급'}</button>}
+      <ErrorText message={error} />
+      <div className="dialog-actions"><button className="button secondary" onClick={onClose}>닫기</button></div>
+    </div>
+  </Modal>;
+
   return <Modal title="트래픽 설정" onClose={onClose}>
     <div className="form">
       {project.traffic_enabled ? <>
@@ -637,6 +666,7 @@ function Detail({ id, projects, onBack, onChange }) {
   </>;
 
   const project = data.project;
+  const isVercel = isVercelProject(project);
   const activeMetric = METRICS.find((item) => item.key === metric);
   const current = [...data.series].reverse().find((item) => item.requests !== null);
   const duration = windowSize === 15 ? '30초' : windowSize === 60 ? '2분' : '12분';
@@ -647,6 +677,10 @@ function Detail({ id, projects, onBack, onChange }) {
   }
 
   async function startTraffic() {
+    if (isVercel) {
+      setModal('collector');
+      return;
+    }
     setModal('');
     setTrafficError('');
     setConnecting(true);
@@ -685,7 +719,7 @@ function Detail({ id, projects, onBack, onChange }) {
       <div className="section-heading"><h2 id="traffic-title"><Activity size={19} /> 트래픽</h2>
         <div className="traffic-actions">
           <span className={'pill ' + (project.agent_state === 'live' ? 'green' : 'gray')}><i />
-            {project.agent_state === 'live' ? '수집 중' : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
+            {project.agent_state === 'live' ? '수집 중' : isVercel ? (project.agent_seen_at ? '최근 로그 수신 ' + time(project.agent_seen_at) : 'Vercel 로그 대기') : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
           <button className="button secondary compact" onClick={() => setModal('collector')}><Settings2 size={15} />트래픽 설정</button>
         </div>
       </div>
@@ -698,8 +732,13 @@ function Detail({ id, projects, onBack, onChange }) {
         <div className="filters" aria-label="조회 기간">{[[15, '15분'], [60, '1시간'], [360, '6시간']].map(([size, label]) =>
           <button key={size} aria-pressed={windowSize === size} onClick={() => { setSelected(null); setWindowSize(size); }}>{label}</button>)}</div>
       </div>
-      <ErrorText message={trafficError || project.traffic_message} />
-      {project.agent_state === 'unconfigured' ? <div className="traffic-empty">
+      {!isVercel && <ErrorText message={trafficError || project.traffic_message} />}
+      {isVercel && !project.agent_seen_at && !current ? <div className="traffic-empty">
+        <p>Vercel에서 아직 요청 로그를 받지 못했습니다.</p>
+        <button className="button primary" onClick={() => setModal('collector')}><Activity size={17} />Vercel 트래픽 설정</button>
+        <small className="muted">위의 HTTP 상태는 VOMP가 보낸 접속 확인 요청의 결과입니다.</small>
+      </div> :
+      project.agent_state === 'unconfigured' ? <div className="traffic-empty">
         <p>서버만 연결하면 방문 기록을 자동으로 읽어 옵니다.</p>
         <button className="button primary" disabled={connecting} onClick={() => project.ssh_host ? startTraffic() : setModal('server')}><Activity size={17} />{connecting ? '서버 확인 중…' : '트래픽 연결'}</button>
         <small className="muted">Nginx·Apache·Caddy 서버를 지원합니다. Caddy는 실행 중인 설정에서 접속 기록을 켭니다.</small>

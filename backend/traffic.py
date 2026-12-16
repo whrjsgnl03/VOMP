@@ -9,6 +9,7 @@ import shlex
 import time
 from collections import Counter, deque
 from datetime import datetime
+from itertools import islice
 from urllib.parse import urlsplit
 
 import asyncssh
@@ -29,7 +30,7 @@ COMBINED = re.compile(r'^\S+ \S+ .*?\[([^\]]+)\] "([A-Z]{2,12}) (/\S*)[^"]*" (\d
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
-def record_events(db, project_id, events):
+def record_events(db, project_id, events, *, heartbeat=True):
     """요청 기록과 수집 신호를 저장한다. 같은 요청은 한 번만 저장한다."""
     now = int(time.time())
     before = db.total_changes
@@ -38,14 +39,56 @@ def record_events(db, project_id, events):
         VALUES (?, ?, ?, ?, ?, ?, ?)
     """, [(project_id, *event) for event in events])
     added = db.total_changes - before
+    if not heartbeat and not added:
+        return 0
     seen = db.execute("SELECT agent_seen_at FROM projects WHERE id = ?", (project_id,)).fetchone()[0]
-    db.execute("INSERT OR IGNORE INTO collector_heartbeats VALUES (?, ?)", (project_id, now - now % 10))
+    if heartbeat:
+        db.execute("INSERT OR IGNORE INTO collector_heartbeats VALUES (?, ?)", (project_id, now - now % 10))
     db.execute("UPDATE projects SET agent_seen_at = ? WHERE id = ?", (now, project_id))
     if not seen or seen // 3600 != now // 3600:
         db.execute("DELETE FROM requests WHERE project_id = ? AND occurred_at < ?", (project_id, now - KEEP_SECONDS))
         db.execute("DELETE FROM collector_heartbeats WHERE project_id = ? AND seen_at < ?",
                    (project_id, now - KEEP_SECONDS))
     return added
+
+
+def vercel_hostname(url):
+    hostname = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return hostname if hostname.endswith(".vercel.app") else None
+
+
+def vercel_events(records, hostname):
+    """Vercel 요청 로그에서 대시보드에 필요한 필드만 가져온다."""
+    now = int(time.time())
+    for record in records:
+        if not isinstance(record, dict) or record.get("environment") not in (None, "production"):
+            continue
+        proxy = record.get("proxy")
+        if not isinstance(proxy, dict):
+            continue
+        request_host = proxy.get("host")
+        host_match = re.fullmatch(r"([a-zA-Z0-9.-]+)(?::[0-9]{1,5})?", request_host) if isinstance(request_host, str) else None
+        if not host_match or host_match[1].lower().rstrip(".") != hostname:
+            continue
+        method = proxy.get("method")
+        route = proxy.get("path")
+        status = proxy.get("statusCode", record.get("statusCode"))
+        timestamp = proxy.get("timestamp", record.get("timestamp"))
+        identifier = proxy.get("vercelId") or record.get("requestId") or record.get("id")
+        if (not isinstance(method, str) or not re.fullmatch(r"[A-Z]{2,12}", method)
+                or not isinstance(route, str) or not route.startswith("/")
+                or type(status) is not int or not 100 <= status <= 599 or status == 101
+                or type(timestamp) is not int or not (now - KEEP_SECONDS) * 1000 <= timestamp <= (now + 60) * 1000
+                or not isinstance(identifier, str) or not 0 < len(identifier) <= 300):
+            continue
+        path = re.sub(r"[\x00-\x1f\x7f]", "", route.split("?", 1)[0])[:300]
+        try:
+            path.encode("utf-8")
+            event_id = "vercel-" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            continue
+        # Vercel 기본 요청 로그는 대시보드의 응답시간 지표를 제공하지 않는다.
+        yield event_id, timestamp // 1000, method, path, status, None
 
 
 class Parser:
@@ -245,10 +288,12 @@ async def keep_following(project_id, owner_id, url):
 
 def enabled_sources():
     with database() as db:
-        return [tuple(row) for row in db.execute("""
+        rows = db.execute("""
             SELECT id, owner_id, url, ssh_host, ssh_user, ssh_port, traffic_enabled_at FROM projects
-            WHERE traffic_enabled = 1 AND ssh_host IS NOT NULL ORDER BY created_at LIMIT ?
-        """, (MAX_SOURCES,))]
+            WHERE traffic_enabled = 1 AND ssh_host IS NOT NULL ORDER BY created_at
+        """)
+        ssh_sources = (tuple(row) for row in rows if not vercel_hostname(row["url"]))
+        return list(islice(ssh_sources, MAX_SOURCES))
 
 
 async def run_traffic():

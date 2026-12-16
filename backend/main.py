@@ -24,7 +24,7 @@ from .storage import account_key, database, initialize
 from .terminal import (
     KeyNotInstalled, TerminalError, install_command, issue_ticket, terminal_key, terminal_socket, websocket_url,
 )
-from .traffic import check_source, record_events, run_traffic
+from .traffic import check_source, record_events, run_traffic, vercel_events, vercel_hostname
 
 COOKIE = "vomp_session"
 SESSION_TTL = 7 * 24 * 3600
@@ -378,10 +378,12 @@ def serialize_project(row):
     result = dict(row)
     del result["agent_hash"]
     del result["next_check"]
+    hosted_on_vercel = bool(vercel_hostname(row["url"]))
+    result["traffic_provider"] = "vercel" if hosted_on_vercel else "ssh"
     result["links"] = json.loads(row["links"] or "[]")
     result["agent_state"] = (
         "live" if row["agent_seen_at"] and row["agent_seen_at"] >= int(time.time()) - 45 else
-        "offline" if row["agent_hash"] or row["traffic_enabled"] else "unconfigured"
+        "offline" if row["agent_hash"] or (row["traffic_enabled"] and not hosted_on_vercel) else "unconfigured"
     )
     result["ssh_command"] = (
         f'ssh -p {row["ssh_port"]} {row["ssh_user"]}@{row["ssh_host"]}'
@@ -542,6 +544,8 @@ def open_terminal(project_id: str, user=Depends(signed_in)):
 async def start_traffic(project_id: str, user=Depends(signed_in)):
     with database() as db:
         project = fetch_project(db, project_id, user["id"])
+    if vercel_hostname(project["url"]):
+        raise HTTPException(409, "Vercel 프로젝트는 트래픽 설정에서 로그 전송을 연결하세요.")
     if not project["ssh_host"]:
         raise HTTPException(409, "서버 주소를 먼저 입력하세요.")
     try:
@@ -572,13 +576,17 @@ def stop_traffic(project_id: str, user=Depends(signed_in)):
 
 
 @api.post("/projects/{project_id}/collector")
-def create_collector_key(project_id: str, user=Depends(signed_in)):
+def create_collector_key(project_id: str, request: Request, user=Depends(signed_in)):
     key = secrets.token_urlsafe(32)
     with database() as db:
-        fetch_project(db, project_id, user["id"])
+        project = fetch_project(db, project_id, user["id"])
         db.execute("UPDATE projects SET agent_hash = ?, agent_seen_at = NULL WHERE id = ? AND owner_id = ?",
                    (token_hash(key), project_id, user["id"]))
-    return {"key": key}
+    result = {"key": key}
+    if vercel_hostname(project["url"]):
+        origin = os.getenv("VOMP_ORIGIN", "").rstrip("/") or str(request.base_url).rstrip("/")
+        result["vercel_endpoint"] = f"{origin}/api/ingest/{project_id}/vercel"
+    return result
 
 
 @api.get("/admin/users", dependencies=[Depends(admin_only)])
@@ -626,6 +634,55 @@ def ingest(project_id: str, batch: TrafficBatch, request: Request):
             db.execute("UPDATE projects SET deploy_status = ?, deploy_at = ? WHERE id = ?",
                        (batch.deployment, now, project_id))
     return {"accepted": added}
+
+
+def vercel_ingest_project(db, project_id, auth_hash):
+    project = fetch_project(db, project_id)
+    if not project["agent_hash"] or not secrets.compare_digest(project["agent_hash"], auth_hash):
+        raise HTTPException(401, "수집 키를 확인하세요.")
+    hostname = vercel_hostname(project["url"])
+    if not hostname:
+        raise HTTPException(409, "Vercel 주소를 등록한 프로젝트만 연결할 수 있습니다.")
+    return hostname
+
+
+def verify_vercel_token(project_id, auth_hash):
+    with database() as db:
+        vercel_ingest_project(db, project_id, auth_hash)
+
+
+def save_vercel_batch(project_id, auth_hash, body, is_ndjson):
+    try:
+        if is_ndjson:
+            records = [json.loads(line) for line in body.splitlines() if line.strip()]
+        else:
+            records = json.loads(body) if body else []
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise HTTPException(422, "Vercel Drain의 전송 형식을 확인하세요.") from error
+    if not isinstance(records, list):
+        raise HTTPException(422, "Vercel 요청 로그 배열을 입력하세요.")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        hostname = vercel_ingest_project(db, project_id, auth_hash)
+        events = list(vercel_events(records, hostname))
+        return {"accepted": record_events(db, project_id, events, heartbeat=False) if events else 0}
+
+
+@api.post("/ingest/{project_id}/vercel")
+async def ingest_vercel(project_id: str, request: Request):
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "수집 키를 확인하세요.")
+    auth_hash = token_hash(auth.removeprefix("Bearer "))
+    await asyncio.to_thread(verify_vercel_token, project_id, auth_hash)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024 * 1024:
+            raise HTTPException(413, "한 번에 최대 1MB까지 받을 수 있습니다.")
+        body.extend(chunk)
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    return await asyncio.to_thread(save_vercel_batch, project_id, auth_hash, body,
+                                   media_type in {"application/x-ndjson", "application/ndjson"})
 
 
 app.include_router(api)
