@@ -121,6 +121,7 @@ def record_discovery(db, project, discovery, now):
         SELECT ssh_host, ssh_user, ssh_port, private_key, public_key, host_key, verified_ip, project_id
         FROM ssh_terminals JOIN projects ON projects.id = project_id
         WHERE owner_id = ? AND host_key IS NOT NULL AND ssh_host IS NOT NULL AND ssh_user IS NOT NULL
+        ORDER BY verified_ip IS NULL, created_at DESC, project_id
     """, (project["owner_id"],)).fetchall()
     candidates = {}
     for donor in donors:
@@ -130,8 +131,8 @@ def record_discovery(db, project, discovery, now):
         ):
             continue
         if target == host or target in addresses or donor["verified_ip"] in addresses:
-            key = (donor["host_key"], donor["ssh_user"], donor["ssh_port"], donor["public_key"])
-            candidates[key] = donor
+            # 프로젝트마다 VOMP 키가 달라도 같은 서버다. 키 접속에 성공한 프로젝트의 키를 먼저 쓴다.
+            candidates.setdefault((donor["host_key"], donor["ssh_user"], donor["ssh_port"]), donor)
     if len(candidates) != 1:
         return
     donor = next(iter(candidates.values()))

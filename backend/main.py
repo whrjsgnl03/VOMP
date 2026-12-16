@@ -443,6 +443,11 @@ def web_origin(value):
     return None
 
 
+def same_hostname(first, second):
+    first, second = web_origin(first), web_origin(second)
+    return bool(first and second and first[1].rstrip(".") == second[1].rstrip("."))
+
+
 def record_page_view(project_id, origin):
     minute = int(time.time()) // 60
     with database() as db:
@@ -510,11 +515,20 @@ def edit_project(project_id: str, data: ProjectEdit, user=Depends(signed_in)):
             db.execute("""
                 UPDATE projects SET status = 'pending', http_code = NULL, response_ms = NULL,
                     check_message = NULL, last_checked = NULL, next_check = 0,
-                    probe_revision = probe_revision + 1, agent_seen_at = NULL, traffic_enabled = 0,
-                    traffic_kind = NULL, traffic_scope = NULL, traffic_message = NULL,
-                    traffic_discovery = NULL, traffic_address = NULL, traffic_since = ?
+                    probe_revision = probe_revision + 1
                 WHERE id = ? AND owner_id = ?
-            """, (now, project_id, user["id"]))
+            """, (project_id, user["id"]))
+            if same_hostname(data.url, project["url"]):
+                # 경로나 http/https만 바뀌면 같은 사이트이므로 트래픽 연결과 지난 기록을 유지한다.
+                db.execute("UPDATE browser_visits SET revision = ? WHERE project_id = ? AND revision = ?",
+                           (project["probe_revision"] + 1, project_id, project["probe_revision"]))
+            else:
+                db.execute("""
+                    UPDATE projects SET agent_seen_at = NULL, traffic_enabled = 0,
+                        traffic_kind = NULL, traffic_scope = NULL, traffic_message = NULL,
+                        traffic_discovery = NULL, traffic_address = NULL, traffic_since = ?
+                    WHERE id = ? AND owner_id = ?
+                """, (now, project_id, user["id"]))
             db.execute("""
                 UPDATE incidents SET resolved_at = ?, end_reason = 'address_changed'
                 WHERE project_id = ? AND resolved_at IS NULL
@@ -629,7 +643,7 @@ def update_about(project_id: str, data: ProjectAbout, user=Depends(signed_in)):
 def save_terminal(project_id: str, data: TerminalTarget, user=Depends(signed_in)):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        project = fetch_project(db, project_id, user["id"])
+        fetch_project(db, project_id, user["id"])
         account = data.user
         if not account:
             # 주소만 입력하면 이 회원이 같은 서버, 그다음 최근 서버에서 쓴 계정을 사용한다.
@@ -643,9 +657,13 @@ def save_terminal(project_id: str, data: TerminalTarget, user=Depends(signed_in)
         db.execute("UPDATE projects SET ssh_host = ?, ssh_user = ?, ssh_port = ? WHERE id = ? AND owner_id = ?",
                    (data.host, account, data.port, project_id, user["id"]))
         key = terminal_key(db, project_id)
-        # 접속 정보를 다시 저장하면 다음 접속에서 서버 키를 새로 확인한다.
-        if (data.host, account, data.port) != (project["ssh_host"], project["ssh_user"], project["ssh_port"]):
-            db.execute("UPDATE ssh_terminals SET host_key = NULL, verified_ip = NULL WHERE project_id = ?", (project_id,))
+        # 접속 정보를 다시 저장하면 다음 접속에서 서버 키를 새로 확인한다. 서버를 다시 만든 경우를 위해
+        # 주소가 같아도 지우고, 같은 서버를 쓰는 이 회원의 다른 프로젝트에도 적용한다.
+        db.execute("""
+            UPDATE ssh_terminals SET host_key = NULL, verified_ip = NULL WHERE project_id = ? OR project_id IN (
+                SELECT id FROM projects WHERE owner_id = ? AND ssh_host = ? AND ssh_port = ?
+            )
+        """, (project_id, user["id"], data.host, data.port))
         return {"command": install_command(key["public_key"])}
 
 
