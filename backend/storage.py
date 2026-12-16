@@ -70,6 +70,11 @@ def initialize():
                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                 seen_at INTEGER NOT NULL, PRIMARY KEY(project_id, seen_at)
             );
+            CREATE TABLE IF NOT EXISTS browser_visits (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL, minute INTEGER NOT NULL, visits INTEGER NOT NULL,
+                PRIMARY KEY(project_id, revision, minute)
+            );
             CREATE TABLE IF NOT EXISTS ssh_terminals (
                 project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
                 private_key TEXT NOT NULL, public_key TEXT NOT NULL, host_key TEXT
@@ -131,4 +136,18 @@ def initialize():
                 if name not in project_columns:
                     db.execute(f"ALTER TABLE projects ADD COLUMN {name} TEXT")
             db.execute("PRAGMA user_version = 4")
+        if version < 5:
+            for name, definition in (
+                ("probe_revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("traffic_discovery", "TEXT"),
+                ("traffic_address", "TEXT"),
+                ("traffic_scope", "TEXT"),
+                ("traffic_auto", "INTEGER NOT NULL DEFAULT 1"),
+                ("traffic_since", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                db.execute(f"ALTER TABLE projects ADD COLUMN {name} {definition}")
+            db.execute("ALTER TABLE ssh_terminals ADD COLUMN verified_ip TEXT")
+            db.execute("ALTER TABLE incidents ADD COLUMN end_reason TEXT")
+            db.execute("UPDATE projects SET traffic_auto = 0 WHERE traffic_enabled = 0 AND traffic_enabled_at IS NOT NULL")
+            db.execute("PRAGMA user_version = 5")
         db.execute("CREATE INDEX IF NOT EXISTS projects_by_owner ON projects(owner_id, created_at)")

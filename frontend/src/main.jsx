@@ -206,12 +206,13 @@ function ProjectLabelFields({ project, projects }) {
 
 const LINK_LIMIT = 10;
 
-function AboutFields({ project, autoFocus }) {
-  const [links, setLinks] = useState(() => (project?.links || []).map((link, key) => ({ ...link, key })));
+function AboutFields({ project }) {
+  const [links, setLinks] = useState(() => (project?.links?.length ? project.links : [{ label: '', url: '' }])
+    .map((link, key) => ({ ...link, key })));
   const nextKey = useRef(links.length);
 
   return <>
-    <label>설명<textarea name="description" rows={5} maxLength={2000} defaultValue={project?.description || ''} autoFocus={autoFocus}
+    <label>설명<textarea name="description" rows={3} maxLength={2000} defaultValue={project?.description || ''}
       placeholder="어떤 프로젝트인지, 기억해 둘 내용을 적어 두세요." /></label>
     <fieldset className="link-fields"><legend>관련 링크</legend>
       {links.map((link) => <div className="link-row" key={link.key}>
@@ -247,106 +248,82 @@ function linkName(link) {
   }
 }
 
-function AboutForm({ project, onClose, onSaved }) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-
-  async function submit(event) {
-    event.preventDefault();
-    setPending(true);
-    setError('');
-    try {
-      await api('/projects/' + project.id + '/about', { method: 'PATCH', body: JSON.stringify(readAbout(event.currentTarget)) });
-      onSaved();
-    } catch (failure) {
-      setError(failure.message);
-      setPending(false);
-    }
-  }
-
-  return <Modal title="프로젝트 소개" onClose={onClose}><form className="form" onSubmit={submit}>
-    <AboutFields project={project} autoFocus />
-    <ErrorText message={error} />
-    <div className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>취소</button>
-      <button className="button primary" disabled={pending}>{pending ? '저장 중…' : '저장'}</button></div>
-  </form></Modal>;
+function projectUrl(value) {
+  const address = value.trim();
+  return /^[a-z][a-z0-9+.-]*:/i.test(address) && !/^[^/:]+:\d+(?:[/?]|$)/.test(address)
+    ? address : 'https://' + address;
 }
 
-function ProjectForm({ projects, onClose, onSaved }) {
+function comparableUrl(value) {
+  try {
+    return new URL(projectUrl(value)).href;
+  } catch {
+    return null;
+  }
+}
+
+function ProjectForm({ project, projects, onClose, onSaved }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const [url, setUrl] = useState(project?.url || '');
+  const duplicate = comparableUrl(url) && projects?.some((item) =>
+    item.id !== project?.id && comparableUrl(item.url) === comparableUrl(url));
 
   async function submit(event) {
     event.preventDefault();
     const { link_label, link_url, ...fields } = Object.fromEntries(new FormData(event.currentTarget));
-    const data = { ...fields, ...readAbout(event.currentTarget) };
-    data.interval_seconds = Number(data.interval_seconds);
-    data.ssh_port = Number(data.ssh_port || 22);
+    const data = { ...fields, ...readAbout(event.currentTarget), url: projectUrl(url) };
+    data.interval_seconds = Number(data.interval_seconds || 60);
+    if (!project) data.ssh_port = Number(data.ssh_port || 22);
     setPending(true);
     setError('');
     try {
-      const project = await api('/projects', { method: 'POST', body: JSON.stringify(data) });
-      onSaved(project);
+      if (!project && (data.description.trim() || data.links.length || data.category.trim() || data.group_name.trim())
+          && !projects?.some((item) => Array.isArray(item.links))) {
+        try {
+          await api('/project-capabilities');
+        } catch (failure) {
+          if (failure.status !== 404 && failure.status !== 405) throw failure;
+          throw new Error('현재 백엔드에서 설명, 링크, 분류 저장을 확인할 수 없습니다. 입력을 유지했습니다. 백엔드 업데이트 후 다시 저장하세요.');
+        }
+      }
+      const saved = await api(project ? '/projects/' + project.id : '/projects', {
+        method: project ? 'PATCH' : 'POST', body: JSON.stringify(data),
+      });
+      onSaved(saved);
     } catch (failure) {
-      setError(failure.message);
+      setError(project && (failure.status === 405 || failure.status === 501)
+        ? '현재 백엔드에서는 통합 수정을 지원하지 않습니다. 입력을 유지했습니다. 백엔드 업데이트 후 다시 저장하세요.'
+        : failure.message);
       setPending(false);
     }
   }
 
-  return <Modal title="프로젝트 추가" onClose={onClose}>
+  const interval = <label>상태 확인 주기 (초)<input name="interval_seconds" type="number" min={5} max={3600} defaultValue={project?.interval_seconds ?? 60} /></label>;
+
+  return <Modal title={project ? '프로젝트 수정' : '프로젝트 등록'} onClose={onClose}>
     <form className="form" onSubmit={submit}>
-      <label>프로젝트 이름<input name="name" maxLength={80} placeholder="예: 포트폴리오" autoFocus required /></label>
-      <label>상태 확인 URL<input name="url" type="url" placeholder="https://example.com" maxLength={2048} required /></label>
-      <label>상태 확인 주기 (초)<input name="interval_seconds" type="number" min={5} max={3600} defaultValue={60} required /></label>
-      <ProjectLabelFields projects={projects} />
-      {/* 이 기능이 없는 이전 서버에서는 입력한 내용이 저장되지 않으므로 숨긴다. */}
-      {(!projects?.length || projects[0].links) && <details className="ssh-fields about-fields"><summary>설명과 관련 링크 (선택)</summary><AboutFields /></details>}
-      <details className="ssh-fields"><summary>SSH 접속 정보 (선택)</summary>
-        <p className="muted small">지금 비워 두면 상세 화면에서 SSH 터미널을 처음 열 때 입력할 수 있습니다.</p>
-        <div className="form-pair"><label>호스트<input name="ssh_host" placeholder="server.example.com" /></label><label>계정 이름<input name="ssh_user" placeholder="deploy" /></label></div>
-        <label>포트<input name="ssh_port" type="number" min={1} max={65535} defaultValue={22} /></label>
-      </details>
+      <label>프로젝트 이름<input name="name" maxLength={80} defaultValue={project?.name} placeholder="예: 포트폴리오" autoFocus required /></label>
+      <label>프로젝트 URL<input name="url" inputMode="url" autoCapitalize="none" spellCheck={false}
+        placeholder="example.com" maxLength={2048} required value={url} onChange={(event) => setUrl(event.target.value)} /></label>
+      {duplicate && <p className="notice small" role="status"><CircleAlert size={15} />이미 등록된 URL입니다. 그래도 저장할 수 있습니다.</p>}
+      <AboutFields project={project} />
+      <ProjectLabelFields project={project} projects={projects} />
+      {project ? interval : <details className="ssh-fields"><summary>고급 설정</summary>
+        {interval}
+        <div className="form-pair"><label>SSH 호스트<input name="ssh_host" placeholder="server.example.com" /></label><label>SSH 계정<input name="ssh_user" placeholder="deploy" /></label></div>
+        <label>SSH 포트<input name="ssh_port" type="number" min={1} max={65535} defaultValue={22} /></label>
+      </details>}
       <ErrorText message={error} />
       <div className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>취소</button>
-        <button className="button primary" disabled={pending}>{pending ? '등록 중…' : '프로젝트 등록'}</button></div>
+        <button className="button primary" disabled={pending}>{pending ? '저장 중…' : project ? '변경사항 저장' : '프로젝트 등록'}</button></div>
     </form>
   </Modal>;
 }
 
-function Settings({ project, projects, onClose, onSaved }) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-
-  async function submit(event) {
-    event.preventDefault();
-    const values = Object.fromEntries(new FormData(event.currentTarget));
-    values.interval_seconds = Number(values.interval_seconds);
-    setPending(true);
-    setError('');
-    try {
-      await api('/projects/' + project.id + '/settings', {
-        method: 'PATCH', body: JSON.stringify(values),
-      });
-      onSaved();
-    } catch (failure) {
-      setError(failure.message);
-      setPending(false);
-    }
-  }
-
-  return <Modal title="운영 설정" onClose={onClose}><form className="form" onSubmit={submit}>
-    <label>상태 확인 주기 (초)<input autoFocus name="interval_seconds" type="number" min={5} max={3600} defaultValue={project.interval_seconds} required /></label>
-    <p className="muted small">현재 주기 {project.interval_seconds}초 · 5초부터 3,600초까지 설정할 수 있습니다.</p>
-    <ProjectLabelFields project={project} projects={projects} />
-    <ErrorText message={error} />
-    <div className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>취소</button>
-      <button className="button primary" disabled={pending}>{pending ? '저장 중…' : '변경사항 저장'}</button></div>
-  </form></Modal>;
-}
-
 // 목록은 같은 화면에 있으므로 위치를 짧게 표시한다. 작은 화면에서는 필요한 만큼만 이동한다.
 function showProjects() {
-  const panel = document.querySelector('.projects-section');
+  const panel = document.querySelector('.project-library');
   panel?.scrollIntoView({ block: 'nearest' });
   panel?.animate([{ borderColor: '#b9b7ff' }, { borderColor: '#b9b7ff', offset: 0.6 }, {}], 900);
 }
@@ -376,142 +353,68 @@ function DeleteProject({ project, onClose, onDeleted }) {
   </div></Modal>;
 }
 
-function DashboardChart({ projects, selected, onSelect, healthy, checked, onList }) {
-  const chartProjects = [...(projects || [])].sort((first, second) =>
-    (second.last_checked || 0) - (first.last_checked || 0)).slice(0, 7).reverse();
-  if (selected && !chartProjects.some((project) => project.id === selected.id)) {
-    if (chartProjects.length === 7) chartProjects.shift();
-    chartProjects.push(selected);
-  }
-  const maximum = Math.max(1, ...chartProjects.map((project) => project.response_ms ?? 0));
-
-  return <div className="pulse-chart">
-    <div className="pulse-readout">
-      <button className="button chart-action" onClick={onList}>프로젝트 목록<ArrowUpRight size={15} /></button>
-      <strong>{checked ? Math.round(healthy / checked * 100) + '%' : '—'}</strong>
-      <span>현재 정상 비율</span>
-      <small>{checked ? '상태 확인을 마친 프로젝트 기준' : '확인된 프로젝트가 없습니다.'}</small>
-    </div>
-    <div className="pulse-plot" aria-label="최근 확인한 프로젝트별 응답시간">
-      {Array.from({ length: 7 }, (_, index) => {
-        const project = chartProjects[index - Math.floor((7 - chartProjects.length) / 2)];
-        if (!project) return <span key={index} className="pulse-column blank" aria-hidden="true"><i /><span>—</span></span>;
-        const active = project.id === selected?.id;
-        const duration = project.response_ms;
-        const height = duration == null ? 12 : Math.max(12, 76 * duration / maximum);
-        const label = duration == null ? '응답시간 없음' : duration.toLocaleString() + ' ms';
-        return <button key={project.id} type="button" className={'pulse-column' + (active ? ' picked' : '')}
-          style={{ '--pulse-ratio': height / 76 }} aria-pressed={active}
-          aria-label={project.name + ' 응답시간 ' + label} title={project.name + ' · ' + label} onClick={() => onSelect(project.id)}>
-          <i />{active && <strong>{label}</strong>}<span>{Array.from(project.name)[0]?.toUpperCase()}</span>
-        </button>;
-      })}
-    </div>
-  </div>;
-}
-
-function ProjectWatchlist({ projects, selected, onSelect, onOpen, onList }) {
-  const listed = (projects || []).slice(0, 4);
-  if (selected && !listed.some((project) => project.id === selected.id)) listed.splice(3, 1, selected);
-  return <section className="panel watch-panel" aria-labelledby="watch-heading">
-    <div className="section-heading"><h2 id="watch-heading">프로젝트 상태</h2><Activity size={19} /></div>
-    <div className="watch-rows">
-      {!listed.length && <p className="watch-empty muted">등록한 프로젝트의 접속 상태가 여기에 표시됩니다.</p>}
-      {listed.map((project) => {
-        const expanded = project.id === selected?.id;
-        return <div key={project.id} className={'watch-row' + (expanded ? ' expanded' : '')}>
-          <button className="watch-toggle" onClick={() => onSelect(expanded ? '' : project.id)} aria-expanded={expanded}>
-            <span className="watch-icon"><Server size={17} /></span><strong>{project.name}</strong>
-            <Pill value={project.status} /><ChevronDown size={17} className="watch-chevron" />
-          </button>
-          {expanded && <div className="watch-data">
-            <dl><div><dt>HTTP 상태</dt><dd>{project.http_code ?? '—'}</dd></div>
-              <div><dt>응답시간</dt><dd>{project.response_ms == null ? '—' : project.response_ms.toLocaleString() + ' ms'}</dd></div>
-              <div><dt>마지막 확인</dt><dd>{time(project.last_checked, true)}</dd></div></dl>
-            <button className="watch-detail" onClick={() => onOpen(project.id)}>상세 보기<ArrowUpRight size={14} /></button>
-          </div>}
-        </div>;
-      })}
-    </div>
-    <button className="button secondary watch-more" onClick={onList}>전체 프로젝트<ArrowRight size={15} /></button>
-  </section>;
+function ProjectLinks({ links }) {
+  if (!links?.length) return null;
+  return <ul className="about-links">{links.map((link, index) => <li key={index}>
+    <a href={link.url} target="_blank" rel="noreferrer" title={link.url}><Link2 size={14} /><span>{linkName(link)}</span></a>
+  </li>)}</ul>;
 }
 
 function Dashboard({ projects, error, onAdd, onOpen, search }) {
-  const live = projects?.filter((project) => project.status === 'up').length;
-  const down = projects?.filter((project) => project.status === 'down').length;
-  const other = projects ? projects.length - live - down : null;
   const [filter, setFilter] = useState('all');
   const [category, setCategory] = useState('');
   const [group, setGroup] = useState('');
-  const [highlight, setHighlight] = useState(null);
   const categories = projectLabels(projects, 'category');
   const groups = projectLabels(projects, 'group_name');
   const activeCategory = categories.includes(category) ? category : '';
   const activeGroup = groups.includes(group) ? group : '';
   const term = search.trim().toLocaleLowerCase();
-  const selected = highlight === '' ? null : projects?.find((project) => project.id === highlight) || projects?.[0];
   const visible = projects?.filter((project) =>
-    (!term || [project.name, project.url, project.category, project.group_name].some((value) => value?.toLocaleLowerCase().includes(term))) &&
+    (!term || [project.name, project.description, project.url].some((value) => value?.toLocaleLowerCase().includes(term))) &&
     (!activeCategory || project.category === activeCategory) &&
     (!activeGroup || project.group_name === activeGroup) &&
-    (filter === 'all' || project.status === filter || (filter === 'pending' && project.status === 'blocked')));
+    (filter === 'all' || project.status === filter || (filter === 'pending' && project.status === 'blocked')))
+    .sort((first, second) => Number(second.status === 'down') - Number(first.status === 'down'));
 
-  return <div className="dashboard-grid">
-    <div className="dashboard-main">
-      <section className="panel dashboard-hero" aria-labelledby="overview-heading">
-        <div className="page-heading"><div><h1 id="overview-heading">운영 현황</h1><p>프로젝트의 접속 상태와 응답시간을 확인하세요.</p></div>
-          <span className="hero-indicator"><Activity size={16} /> 모니터링</span>
-        </div>
-        <ErrorText message={error?.message} />
-        <div className="overview-metrics">
-          <div className="overview-metric lavender"><span>전체 프로젝트 <Box size={18} /></span><strong>{projects?.length ?? '—'}<small>개</small></strong></div>
-          <div className="overview-metric yellow"><span>접속 불가 <CircleAlert size={18} /></span><strong>{down ?? '—'}<small>개</small></strong></div>
-          <div className="overview-metric neutral"><span>정상 <Check size={18} /></span><strong>{live ?? '—'}<small>개</small></strong></div>
-        </div>
-        <DashboardChart projects={projects} selected={selected} onSelect={setHighlight} healthy={live} checked={projects ? projects.length - other : 0} onList={showProjects} />
-      </section>
-      <section className="panel projects-section" aria-labelledby="projects-title">
-      <div className="section-heading"><h2 id="projects-title">프로젝트 <span>{projects?.length ?? '—'}</span></h2>
-        <div className="filters" aria-label="상태 필터">
-          {[['all', '전체'], ['up', '정상'], ['down', '접속 불가'], ['pending', '대기·제한']].map(([key, label]) =>
-            <button key={key} onClick={() => setFilter(key)} aria-pressed={filter === key}>{label}</button>)}
-        </div>
+  return <section className="panel project-library" aria-labelledby="projects-title">
+    <div className="page-heading"><div><h1 id="projects-title">내 프로젝트</h1>
+      <p>{projects ? `프로젝트 ${projects.length}개 · 접속 불가 ${projects.filter(({ status }) => status === 'down').length}개` : '프로젝트 목록'}</p></div>
+      <button className="button primary" onClick={onAdd}><Plus size={17} />프로젝트 등록</button>
+    </div>
+    <ErrorText message={error?.message} />
+    {projects?.length > 0 && <div className="library-filters">
+      <div className="filters" aria-label="상태 필터">
+        {[['all', '전체'], ['up', '정상'], ['down', '접속 불가'], ['pending', '대기·제한']].map(([key, label]) =>
+          <button key={key} onClick={() => setFilter(key)} aria-pressed={filter === key}>{label}</button>)}
       </div>
       {(categories.length > 0 || groups.length > 0) && <div className="classification-filters">
-        <label>카테고리<select aria-label="카테고리" value={activeCategory} onChange={(event) => setCategory(event.target.value)}>
+        {categories.length > 0 && <select aria-label="카테고리" value={activeCategory} onChange={(event) => setCategory(event.target.value)}>
           <option value="">전체 카테고리</option>{categories.map((value) => <option key={value}>{value}</option>)}
-        </select></label>
-        <label>그룹<select aria-label="그룹" value={activeGroup} onChange={(event) => setGroup(event.target.value)}>
+        </select>}
+        {groups.length > 0 && <select aria-label="그룹" value={activeGroup} onChange={(event) => setGroup(event.target.value)}>
           <option value="">전체 그룹</option>{groups.map((value) => <option key={value}>{value}</option>)}
-        </select></label>
+        </select>}
       </div>}
-      {projects === null && !error && <div className="panel empty">프로젝트를 불러오는 중입니다.</div>}
-      {projects?.length === 0 && <div className="empty"><span className="empty-icon"><Box size={29} strokeWidth={1.6} /></span>
-        <h3>첫 프로젝트를 등록하세요</h3><p>주소를 등록하면 VOMP가 접속 상태를 주기적으로 확인합니다.</p></div>}
-      {projects?.length > 0 && visible?.length === 0 && <div className="panel empty">선택한 조건에 맞는 프로젝트가 없습니다.</div>}
-      {visible?.length > 0 && <div className="panel table-scroll"><table>
-        <thead><tr><th>프로젝트</th><th>접속 상태</th><th>최근 배포</th><th>마지막 확인</th><th aria-label="상세 보기" /></tr></thead>
-        <tbody>{visible.map((project) => <tr key={project.id}>
-          <td><button className="project-link" onClick={() => onOpen(project.id)}>
-            <span className="project-icon"><Server size={19} /></span><span><strong>{project.name}</strong><small>{project.url}</small><ProjectTags project={project} /></span>
-          </button></td>
-          <td><Pill value={project.status} /></td><td><Pill value={project.deploy_status} values={DEPLOY} /></td>
-          <td className="muted tabular">{time(project.last_checked, true)}</td>
-          <td><button className="icon-button" aria-label={project.name + ' 상세 보기'} onClick={() => onOpen(project.id)}><ArrowUpRight size={17} /></button></td>
-        </tr>)}</tbody>
-      </table></div>}
-      </section>
-    </div>
-    <aside className="dashboard-aside">
-      <ProjectWatchlist projects={projects} selected={selected} onSelect={setHighlight} onOpen={onOpen} onList={showProjects} />
-      <section className="quick-panel" aria-labelledby="quick-heading">
-        <span className="quick-icon"><Plus size={22} /></span><h2 id="quick-heading">프로젝트 등록</h2>
-        <p>서비스 주소를 추가하고 접속 상태 확인을 시작하세요.</p>
-        <button className="button quick-add" onClick={onAdd}>프로젝트 추가 <Plus size={16} /></button>
-      </section>
-    </aside>
-  </div>;
+    </div>}
+    {projects === null && !error && <p className="empty">프로젝트를 불러오는 중입니다.</p>}
+    {projects?.length === 0 && <div className="empty"><span className="empty-icon"><Box size={28} strokeWidth={1.6} /></span>
+      <h3>첫 프로젝트를 등록하세요</h3><p>이름과 URL을 입력하면 접속 상태 확인이 시작됩니다.</p></div>}
+    {projects?.length > 0 && visible.length === 0 && <p className="empty">선택한 조건에 맞는 프로젝트가 없습니다.</p>}
+    {visible?.length > 0 && <ul className="library-list">{visible.map((project) => <li key={project.id}>
+      <div className="library-row">
+        <button className="project-link" onClick={() => onOpen(project.id)}>
+          <span className="project-icon"><Server size={19} /></span>
+          <span><strong>{project.name}</strong><small>{project.url}</small></span>
+        </button>
+        <Pill value={project.status} />
+      </div>
+      <div className="library-about">
+        {project.description && <p title={project.description}>{project.description}</p>}
+        <ProjectTags project={project} />
+        <ProjectLinks links={project.links} />
+      </div>
+    </li>)}</ul>}
+  </section>;
 }
 
 function ProjectTags({ project }) {
@@ -618,9 +521,10 @@ function TrafficChart({ series, metric, selected, onSelect, unit }) {
             const value = item[metric];
             const active = selected?.start === item.start;
             return <button key={item.start} className={'chart-column' + (active ? ' selected' : '')}
-              aria-pressed={active}
+              aria-pressed={onSelect ? active : undefined}
+              tabIndex={onSelect ? undefined : -1}
               title={time(item.start) + ' · ' + (value === null ? '지표 없음' : value.toLocaleString() + unit)}
-              aria-label={time(item.start) + ' 로그 보기'} onClick={() => onSelect(item)}>
+              aria-label={onSelect ? time(item.start) + ' 로그 보기' : undefined} onClick={onSelect ? () => onSelect(item) : undefined}>
               {value !== null && <span className="bar" style={{ height: Math.max(2, value / max * 100) + '%' }} />}
             </button>;
           })}
@@ -667,9 +571,15 @@ function Detail({ id, projects, onBack, onChange }) {
 
   const project = data.project;
   const isVercel = isVercelProject(project);
+  const hosted = project.traffic_discovery === 'hosted';
+  const base = API_ORIGIN || window.location.origin;
+  const snippet = '<script defer src="' + base + '/api/page-view.js" data-vomp-project="' + project.id
+    + '" referrerpolicy="no-referrer"></script>';
   const activeMetric = METRICS.find((item) => item.key === metric);
   const current = [...data.series].reverse().find((item) => item.requests !== null);
   const duration = windowSize === 15 ? '30초' : windowSize === 60 ? '2분' : '12분';
+  const sourceMessage = trafficError || project.traffic_message;
+  const showServerTraffic = !hosted || project.agent_seen_at || current;
 
   function changed() {
     refresh();
@@ -688,8 +598,7 @@ function Detail({ id, projects, onBack, onChange }) {
       await api('/projects/' + id + '/traffic', { method: 'POST' });
       changed();
     } catch (failure) {
-      if (failure.status === 409) setModal('server');
-      else setTrafficError(failure.status === 404 && failure.message === 'Not Found'
+      setTrafficError(failure.status === 404 && failure.message === 'Not Found'
         ? '서버 업데이트가 아직 끝나지 않아 트래픽을 연결할 수 없습니다.' : failure.message);
     } finally {
       setConnecting(false);
@@ -703,62 +612,33 @@ function Detail({ id, projects, onBack, onChange }) {
       <a href={project.url} target="_blank" rel="noreferrer" className="project-url">{project.url}<ArrowUpRight size={14} /></a>
       <ProjectTags project={project} />
       </div><div className="detail-actions">
-        <button className="button secondary" onClick={() => setModal('settings')}><Settings2 size={17} />운영 설정</button>
+        <button className="button secondary" onClick={() => setModal('edit')}><Pencil size={17} />프로젝트 수정</button>
         <button className="button secondary delete-button" aria-label="프로젝트 삭제" title="프로젝트 삭제" onClick={() => setModal('delete')}><Trash2 size={17} /></button>
       </div>
     </div>
     <ErrorText message={error?.message || project.check_message} />
     {notice && <p className="notice" role="status"><Check size={16} />{notice}</p>}
-    <div className="detail-meta">
+    </div>
+    <section className="panel detail-panel about-panel">
+      <div className="section-heading"><h2><FileText size={19} /> 프로젝트 소개</h2></div>
+      <div className="about-body">
+        {project.description && <p>{project.description}</p>}
+        <ProjectLinks links={project.links} />
+        {!project.description && !project.links?.length && <p className="muted">등록된 설명이나 관련 링크가 없습니다.</p>}
+      </div>
+    </section>
+    <section className="project-health" aria-labelledby="project-health-title">
+    <h2 id="project-health-title">접속 상태</h2><div className="detail-meta">
       <div><span>마지막 접속 확인</span><strong>{time(project.last_checked, true)}</strong></div>
-      <div><span>HTTP 상태</span><strong>{project.http_code ?? '—'}{project.response_ms !== null && <small> / {project.response_ms} ms</small>}</strong></div>
+      <div><span>HTTP 상태</span><strong>{project.http_code ?? '—'}{project.response_ms != null && <small> / {project.response_ms} ms</small>}</strong></div>
       <div><span>최근 배포</span><Pill value={project.deploy_status} values={DEPLOY} /></div>
       <div><span>상태 확인 주기</span><strong>{project.interval_seconds}초</strong></div>
-    </div></div>
-    <section className="panel detail-panel traffic-panel" aria-labelledby="traffic-title">
-      <div className="section-heading"><h2 id="traffic-title"><Activity size={19} /> 트래픽</h2>
-        <div className="traffic-actions">
-          <span className={'pill ' + (project.agent_state === 'live' ? 'green' : 'gray')}><i />
-            {project.agent_state === 'live' ? '수집 중' : isVercel ? (project.agent_seen_at ? '최근 로그 수신 ' + time(project.agent_seen_at) : 'Vercel 로그 대기') : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
-          <button className="button secondary compact" onClick={() => setModal('collector')}><Settings2 size={15} />트래픽 설정</button>
-        </div>
-      </div>
-      <div className="metric-tabs" aria-label="트래픽 지표">
-        {METRICS.map(({ key, label, unit, icon: Icon }) => <button key={key} onClick={() => setMetric(key)} aria-pressed={metric === key}>
-          <span><Icon size={16} />{label}</span><strong>{current?.[key] != null ? current[key].toLocaleString() + ' ' + unit : '—'}</strong>
-        </button>)}
-      </div>
-      <div className="chart-toolbar"><span className="muted small">{duration} 단위 · 시간대를 선택해 로그를 확인하세요</span>
-        <div className="filters" aria-label="조회 기간">{[[15, '15분'], [60, '1시간'], [360, '6시간']].map(([size, label]) =>
-          <button key={size} aria-pressed={windowSize === size} onClick={() => { setSelected(null); setWindowSize(size); }}>{label}</button>)}</div>
-      </div>
-      {!isVercel && <ErrorText message={trafficError || project.traffic_message} />}
-      {isVercel && !project.agent_seen_at && !current ? <div className="traffic-empty">
-        <p>Vercel에서 아직 요청 로그를 받지 못했습니다.</p>
-        <button className="button primary" onClick={() => setModal('collector')}><Activity size={17} />Vercel 트래픽 설정</button>
-        <small className="muted">위의 HTTP 상태는 VOMP가 보낸 접속 확인 요청의 결과입니다.</small>
-      </div> :
-      project.agent_state === 'unconfigured' ? <div className="traffic-empty">
-        <p>서버만 연결하면 방문 기록을 자동으로 읽어 옵니다.</p>
-        <button className="button primary" disabled={connecting} onClick={() => project.ssh_host ? startTraffic() : setModal('server')}><Activity size={17} />{connecting ? '서버 확인 중…' : '트래픽 연결'}</button>
-        <small className="muted">Nginx·Apache·Caddy 서버를 지원합니다. Caddy는 실행 중인 설정에서 접속 기록을 켭니다.</small>
-      </div> : <TrafficChart series={data.series} metric={metric} unit={activeMetric.unit} selected={selected} onSelect={setSelected} />}
-    </section>
-    <Logs projectId={id} selected={selected} />
-    <div className="detail-bottom">
-      {project.links && <section className="panel detail-panel about-panel"><div className="section-heading"><h2><FileText size={19} /> 프로젝트 소개</h2>
-        <button className="button secondary compact" onClick={() => setModal('about')}><Pencil size={14} />{project.description || project.links.length ? '수정' : '작성'}</button></div>
-        <div className="about-body">
-          {project.links.length > 0 && <ul className="about-links">{project.links.map((link, index) => <li key={index}>
-            <a href={link.url} target="_blank" rel="noreferrer" title={link.url}><Link2 size={14} /><span>{linkName(link)}</span></a></li>)}</ul>}
-          {project.description ? <p>{project.description}</p> : !project.links.length && <p className="muted">설명과 GitHub, 문서 같은 링크를 붙여 둘 수 있습니다.</p>}
-        </div>
-      </section>}
+    </div></section>
       <section className="panel detail-panel incidents-panel"><div className="section-heading"><h2><Clock3 size={19} /> 장애·복구 기록</h2></div>
         {!data.incidents.length ? <p className="muted panel-message">기록된 장애가 없습니다.</p> : <ul className="incidents">
-          {data.incidents.map((incident) => <li key={incident.started_at}>
+          {data.incidents.map((incident) => <li key={incident.id ?? incident.started_at}>
             <span className="status-dot red" /><div><strong>{time(incident.started_at, true)} 발생</strong>
-              <small>{incident.resolved_at ? time(incident.resolved_at, true) + ' 복구' : '장애 진행 중'}</small></div>
+              <small>{incident.resolved_at ? time(incident.resolved_at, true) + (incident.end_reason === 'address_changed' ? ' 주소 변경으로 종료' : ' 복구') : '장애 진행 중'}</small></div>
           </li>)}
         </ul>}
       </section>
@@ -768,12 +648,63 @@ function Detail({ id, projects, onBack, onChange }) {
           {project.ssh_host && <span className="muted small">{project.ssh_user}@{project.ssh_host}</span>}
         </div>
       </section>
-    </div></div>
-    {modal === 'settings' && <Settings project={project} projects={projects} onClose={() => setModal('')} onSaved={() => {
-      changed(); setModal(''); setNotice('상태 확인 주기를 저장했습니다.');
-    }} />}
-    {modal === 'about' && <AboutForm project={project} onClose={() => setModal('')} onSaved={() => {
-      changed(); setModal(''); setNotice('프로젝트 소개를 저장했습니다.');
+    <details className="panel detail-panel traffic-fold">
+      <summary><Activity size={19} /> 트래픽 보기
+        {project.recent_requests != null && <span className="muted small">최근 1시간 요청 {project.recent_requests.toLocaleString()}건</span>}
+        {project.recent_visits != null && <span className="muted small">최근 1시간 브라우저 방문 {project.recent_visits.toLocaleString()}회</span>}
+        <ChevronDown size={18} className="traffic-chevron" />
+      </summary>
+    <section className="panel detail-panel traffic-panel" aria-labelledby="traffic-title">
+      <div className="section-heading"><h2 id="traffic-title"><Activity size={19} /> 트래픽</h2>
+        <div className="traffic-actions">
+          <span className={'pill ' + (project.agent_state === 'live' ? 'green' : 'gray')}><i />
+            {project.agent_state === 'live' ? '수집 중' : isVercel ? (project.agent_seen_at ? '최근 로그 수신 ' + time(project.agent_seen_at) : 'Vercel 로그 대기') : project.agent_state === 'offline' ? '수집 신호 없음' : '수집기 미연결'}</span>
+          <button className="button secondary compact" onClick={() => setModal('collector')}><Settings2 size={15} />트래픽 설정</button>
+        </div>
+      </div>
+      <div className="chart-toolbar"><span className="muted small">{duration} 단위</span>
+        <div className="filters" aria-label="조회 기간">{[[15, '15분'], [60, '1시간'], [360, '6시간']].map(([size, label]) =>
+          <button key={size} aria-pressed={windowSize === size} onClick={() => { setSelected(null); setWindowSize(size); }}>{label}</button>)}</div>
+      </div>
+      {showServerTraffic && <><div className="metric-tabs" aria-label="트래픽 지표">
+        {METRICS.map(({ key, label, unit, icon: Icon }) => <button key={key} onClick={() => setMetric(key)} aria-pressed={metric === key}>
+          <span><Icon size={16} />{label}</span><strong>{current?.[key] != null ? current[key].toLocaleString() + ' ' + unit : '—'}</strong>
+        </button>)}
+      </div>
+      {!isVercel && <ErrorText message={sourceMessage} />}
+      {project.traffic_scope === 'server' && <p className="muted small">서버 전체 요청 · 이 기록에서 사이트별 요청을 구분할 수 없습니다.</p>}
+      {project.traffic_scope === 'domain' && <p className="muted small">등록한 도메인의 서버 요청</p>}
+      {!hosted && project.traffic_enabled && sourceMessage?.match(/다시 로그인|SSH 서버에 연결|서버 주소를 찾지/) &&
+        <button className="button secondary compact" onClick={() => setModal('server')}>SSH 다시 로그인</button>}
+      {isVercel && !hosted && !project.agent_seen_at && !current ? <div className="traffic-empty">
+        <p>Vercel에서 아직 요청 로그를 받지 못했습니다.</p>
+        <button className="button primary" onClick={() => setModal('collector')}><Activity size={17} />Vercel 트래픽 설정</button>
+        <small className="muted">위의 HTTP 상태는 VOMP가 보낸 접속 확인 요청의 결과입니다.</small>
+      </div> :
+      !hosted && project.agent_state === 'unconfigured' ? <div className="traffic-empty">
+        <p>{project.traffic_discovery === 'cdn' ? 'CDN 뒤에 있는 원본 서버 주소를 입력하세요.'
+          : project.traffic_discovery === 'unavailable' ? '사이트의 서버 주소를 확인할 수 없습니다. 실제 서버 주소를 입력하세요.'
+          : project.traffic_address ? '찾은 서버에 한 번 로그인하면 접속 기록을 읽기 시작합니다.'
+          : '서버의 접속 기록을 읽으려면 SSH 서버에 로그인하세요.'}</p>
+        <button className="button primary" disabled={connecting} onClick={() => setModal('server')}><Activity size={17} />{connecting ? '서버 확인 중…' : '트래픽 연결'}</button>
+        <small className="muted">Nginx·Apache·Caddy 서버를 지원합니다. Caddy는 실행 중인 설정에서 접속 기록을 켭니다.</small>
+      </div> : <TrafficChart series={data.series} metric={metric} unit={activeMetric.unit} selected={selected} onSelect={setSelected} />}</>}
+      {hosted && <div className="browser-traffic">
+        <h3>브라우저 페이지 방문</h3>
+        <p className="muted small">사이트의 HTML에 이 스크립트를 넣으세요. 이 방문 수는 브라우저가 보낸 값이라 위조될 수 있습니다.</p>
+        <div className="visit-snippet"><input aria-label="방문 수집 스크립트" readOnly value={snippet} onFocus={(event) => event.target.select()} />
+          <CopyButton value={snippet} label="스크립트 복사" /></div>
+        {project.recent_visits != null ? <p>최근 1시간 {project.recent_visits.toLocaleString()}회</p>
+          : <p className="muted small">아직 페이지 방문 신호를 받지 못했습니다.</p>}
+        {data.visit_series?.some((item) => item.requests != null) && <TrafficChart series={data.visit_series}
+          metric="requests" unit="회" selected={null} />}
+      </div>}
+    </section>
+    {showServerTraffic && <Logs projectId={id} selected={selected} />}
+
+    </details></div>
+    {modal === 'edit' && <ProjectForm project={project} projects={projects} onClose={() => setModal('')} onSaved={() => {
+      changed(); setModal(''); setNotice('프로젝트를 저장했습니다.'); setSelected(null);
     }} />}
     {modal === 'server' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} onReady={startTraffic} /></Suspense>}
     {modal === 'terminal' && <Suspense fallback={null}><TerminalWindow project={project} api={api} onClose={() => setModal('')} onChanged={changed} /></Suspense>}
@@ -908,7 +839,7 @@ function Console({ name, role, onLogout }) {
       </div>
     </aside>
     <div className="workspace">
-      <header className="topbar"><div className="topbar-main"><strong>{adminView ? '회원 관리' : projectId ? '프로젝트 상세' : 'Overview'}</strong>
+      <header className="topbar"><div className="topbar-main"><strong>{adminView ? '회원 관리' : projectId ? '프로젝트 상세' : '프로젝트'}</strong>
         {!adminView && !projectId && <form className="project-search" onSubmit={(event) => { event.preventDefault(); viewProjects(); }}>
           <Search size={17} /><input type="search" aria-label="프로젝트 검색" placeholder="프로젝트 검색" value={search} onChange={(event) => setSearch(event.target.value)} />
         </form>}
@@ -920,7 +851,7 @@ function Console({ name, role, onLogout }) {
           : <Dashboard projects={data} error={error} onAdd={() => setAdding(true)} onOpen={navigate} search={search} />}
       </main>
     </div>
-    {adding && <ProjectForm projects={data} onClose={() => setAdding(false)} onSaved={() => { setAdding(false); refresh(); }} />}
+    {adding && <ProjectForm projects={data} onClose={() => setAdding(false)} onSaved={(project) => { setAdding(false); navigate(project.id); refresh(); }} />}
   </div>;
 }
 

@@ -9,11 +9,13 @@ import shlex
 import time
 from collections import Counter, deque
 from datetime import datetime
+from pathlib import PurePosixPath
 from itertools import islice
 from urllib.parse import urlsplit
 
 import asyncssh
 
+from .monitor import PROBE_AGENT
 from .storage import database
 from .terminal import KeyNotInstalled, TerminalError, connect
 
@@ -64,7 +66,7 @@ def vercel_events(records, hostname):
         if not isinstance(record, dict) or record.get("environment") not in (None, "production"):
             continue
         proxy = record.get("proxy")
-        if not isinstance(proxy, dict):
+        if not isinstance(proxy, dict) or PROBE_AGENT in (proxy.get("userAgent"), record.get("userAgent")):
             continue
         request_host = proxy.get("host")
         host_match = re.fullmatch(r"([a-zA-Z0-9.-]+)(?::[0-9]{1,5})?", request_host) if isinstance(request_host, str) else None
@@ -92,12 +94,15 @@ def vercel_events(records, hostname):
 
 
 class Parser:
-    def __init__(self, host=None):
+    def __init__(self, host=None, scope="server"):
         self.host = host
+        self.scope = scope
         self.repeats = Counter()
 
     def __call__(self, line):
         line = ANSI.sub("", line).strip()
+        if self.host and COMBINED.match(line):
+            raise TerminalError("Caddy 기록에서 요청 도메인을 읽을 수 없습니다. JSON 접근 로그를 사용하세요.")
         try:
             values = self.json_line(line) if line.startswith("{") else self.combined_line(line)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -121,17 +126,23 @@ class Parser:
         item = json.loads(line)
         if "request" in item:
             request = item["request"]
-            if self.host and request["host"].rsplit(":", 1)[0].lower() != self.host:
+            agent = next((value for key, value in request.get("headers", {}).items()
+                          if key.lower() == "user-agent"), [])
+            if PROBE_AGENT in agent:
+                return None
+            if self.host and (urlsplit("//" + request["host"]).hostname or "").lower().rstrip(".") != self.host:
                 return None
             return float(item["ts"]), request["method"], request["uri"], int(item["status"]), round(
                 float(item["duration"]) * 1000, 2)
+        if self.host or item.get("user_agent") == PROBE_AGENT:
+            return None
         return float(item["time"]), item["method"], item["route"], int(item["status"]), round(
             float(item["duration_seconds"]) * 1000, 2)
 
     @staticmethod
     def combined_line(line):
         match = COMBINED.match(line)
-        if not match:
+        if not match or f'"{PROBE_AGENT}"' in line:
             return None
         at = datetime.strptime(match[1], "%d/%b/%Y:%H:%M:%S %z").timestamp()
         return at, match[2], match[3], int(match[4]), None
@@ -149,68 +160,102 @@ async def caddy_config(connection, path):
         return None
 
 
-async def enable_caddy_logs(connection):
-    """Caddy는 기본으로 접근 기록을 남기지 않는다. 설정 파일은 두고 실행 중인 설정에서만 켠다."""
+def caddy_hosts(value):
+    if isinstance(value, dict):
+        hosts = value.get("host")
+        found = {host.lower().rstrip(".") for host in hosts if isinstance(host, str)} if isinstance(hosts, list) else set()
+        return found.union(*(caddy_hosts(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(caddy_hosts(item) for item in value))
+    return set()
+
+
+async def enable_caddy_logs(connection, host):
+    """등록 도메인을 처리하는 Caddy 서버의 실행 중 설정에서 접근 기록을 켠다."""
     servers = await caddy_config(connection, "apps/http/servers")
     if not isinstance(servers, dict):
-        return None
+        return False
+    matched = False
     for name, server in servers.items():
-        if server.get("logs") is None and re.fullmatch(r"[\w.-]+", name):
-            await run(connection, "curl -fsS -m 4 -X POST -H 'Content-Type: application/json' -d '{}' "
-                      + shlex.quote(f"{CADDY_API}apps/http/servers/{name}/logs"))
-    return servers
-
-
-def hosts_in(value):
-    if isinstance(value, dict):
-        found = {host.lower() for host in value.get("host", []) if isinstance(host, str)} \
-            if isinstance(value.get("host"), list) else set()
-        return found.union(*(hosts_in(item) for item in value.values()))
-    if isinstance(value, list):
-        return set().union(*(hosts_in(item) for item in value))
-    return set()
+        hosts = caddy_hosts(server.get("routes", []))
+        wildcard = "*." + host.split(".", 1)[1] if "." in host else ""
+        if hosts and host not in hosts and wildcard not in hosts:
+            continue
+        matched = True
+        if server.get("logs") is None:
+            if not re.fullmatch(r"[\w.-]+", name) or not await run(
+                connection, "curl -fsS -m 4 -X POST -H 'Content-Type: application/json' -d '{}' "
+                + shlex.quote(f"{CADDY_API}apps/http/servers/{name}/logs") + " && echo enabled"
+            ):
+                raise TerminalError("Caddy 접속 기록을 켤 수 없습니다. 이 SSH 계정에서 Caddy 관리 API를 사용할 수 있어야 합니다.")
+    if not matched:
+        raise TerminalError("등록된 도메인을 처리하는 Caddy 사이트를 찾지 못했습니다. 프로젝트 URL을 확인하세요.")
+    return True
 
 
 async def find_source(connection, url):
     """(이름, 기록을 이어 읽는 명령, 해석기)를 돌려준다."""
-    host = (urlsplit(url).hostname or "").lower()
+    host = (urlsplit(url).hostname or "").encode("idna").decode().lower().rstrip(".")
     running = await run(connection, "ps -e -o comm= 2>/dev/null || ps ax -o comm=")
-    names = {line.strip().rsplit("/", 1)[-1] for line in running.splitlines()}
+    names = {PurePosixPath(line.strip().split(maxsplit=1)[0]).name.rstrip(":")
+             for line in running.splitlines() if line.strip()}
     if names & {"nginx", "apache2", "httpd"}:
         listed = await run(connection, SUDO + f"$S sh -c {shlex.quote(f'ls -1 {LOG_FILES} 2>/dev/null; true')}")
         files = [line.strip() for line in listed.splitlines() if line.strip().startswith("/")]
-        # 이 사이트 전용 기록 파일이 있으면 그 파일만 읽는다.
-        files = [file for file in files if host and host in file.lower()] or files
-        if files:
+        if "nginx" in names and not files:
+            # 패키지 기본 경로 밖에 있는 로그도 실제 Nginx 설정에서 찾아 읽는다.
+            config = await run(connection, SUDO + "$S nginx -T 2>/dev/null")
+            files = list(dict.fromkeys(re.findall(
+                r'(?m)^\s*access_log\s+(/[^\s;"\x27$]+)(?=[\s;])', config)))
+        readable = []
+        for file in files[:20]:
+            if await run(connection, SUDO + f"$S test -r {shlex.quote(file)} && echo readable"):
+                readable.append(file)
+        # 파일 이름이 도메인 전용인 경우에만 범위를 좁힌다.
+        dedicated = [file for file in readable if PurePosixPath(file).name.lower() in
+                     {f"{host}.access.log", f"{host}-access.log", f"{host}_access.log", f"access-{host}.log"}]
+        if readable:
             label = "Nginx" if "nginx" in names else "Apache"
-            return label, SUDO + f"exec $S tail -q -n 2000 -F {' '.join(map(shlex.quote, files[:20]))}", Parser()
+            paths = " ".join(map(shlex.quote, dedicated or readable))
+            return label, SUDO + f"exec $S tail -q -n 2000 -F {paths}", Parser(scope="domain" if dedicated else "server")
+        raise TerminalError("접속 기록을 읽을 수 없습니다. 이 SSH 계정에 로그 읽기 권한을 주세요.")
 
-    servers = await enable_caddy_logs(connection)
-    if servers is not None:
-        parser = Parser(host if host in hosts_in(servers) else None)
+    if await enable_caddy_logs(connection, host):
+        parser = Parser(host, scope="domain")
         logs = await caddy_config(connection, "logging/logs") or {}
         files = [item["writer"]["filename"] for item in logs.values()
                  if any("http.log.access" in name for name in item.get("include", []))
                  and item.get("writer", {}).get("output") == "file"]
         if files:
+            readable = [file for file in files[:20]
+                        if await run(connection, SUDO + f"$S test -r {shlex.quote(file)} && echo readable")]
+            if not readable:
+                raise TerminalError("Caddy 접속 기록을 읽을 수 없습니다. 이 SSH 계정에 로그 읽기 권한을 주세요.")
+            files = readable
             return "Caddy", SUDO + f"exec $S tail -q -n 2000 -F {' '.join(map(shlex.quote, files[:20]))}", parser
+        if not await run(connection, SUDO + "$S journalctl -u caddy -n 1 -q -o cat -a --no-pager"):
+            raise TerminalError("Caddy 저널에서 기록을 읽을 수 없습니다. 이 SSH 계정에 저널 읽기 권한을 주세요.")
         return "Caddy", SUDO + ("exec $S env SYSTEMD_COLORS=0 journalctl -u caddy -o cat -a --no-pager "
                                 "-n 2000 -f"), parser
     raise TerminalError("이 서버에서 Nginx, Apache, Caddy의 접속 기록을 찾지 못했습니다.")
 
 
-def set_state(project_id, message, kind=None):
+def set_state(project_id, revision, message, kind=None, scope=None):
     with database() as db:
-        db.execute("UPDATE projects SET traffic_message = ?, traffic_kind = COALESCE(?, traffic_kind) "
-                   "WHERE id = ? AND traffic_enabled = 1",
-                   (message, kind, project_id))
+        db.execute("""UPDATE projects SET traffic_message = ?, traffic_kind = COALESCE(?, traffic_kind),
+                   traffic_scope = COALESCE(?, traffic_scope)
+                   WHERE id = ? AND probe_revision = ? AND traffic_enabled = 1""",
+                   (message, kind, scope, project_id, revision))
 
 
-def save(project_id, events):
+def save(project_id, revision, events):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM projects WHERE id = ? AND traffic_enabled = 1", (project_id,)).fetchone():
-            record_events(db, project_id, events)
+        project = db.execute("""SELECT traffic_since FROM projects
+                             WHERE id = ? AND probe_revision = ? AND traffic_enabled = 1""",
+                             (project_id, revision)).fetchone()
+        if project:
+            record_events(db, project_id, [event for event in events if event[1] >= project["traffic_since"]])
 
 
 async def check_source(project_id, owner_id, url):
@@ -222,14 +267,14 @@ async def check_source(project_id, owner_id, url):
         connection.close()
 
 
-async def follow(project_id, owner_id, url):
+async def follow(project_id, owner_id, url, revision):
     connection = await connect(project_id, owner_id)
     try:
         kind, command, parser = await find_source(connection, url)
         # 터미널을 할당하면 연결이 끊길 때 서버의 tail 프로세스도 함께 종료된다.
         process = await connection.create_process(command, term_type="dumb", stderr=asyncssh.DEVNULL,
                                                   encoding="utf-8", errors="replace")
-        await asyncio.to_thread(set_state, project_id, None, kind)
+        await asyncio.to_thread(set_state, project_id, revision, None, kind, parser.scope)
         events = deque(maxlen=5000)
 
         async def read():
@@ -244,10 +289,10 @@ async def follow(project_id, owner_id, url):
             await asyncio.sleep(1)
             while True:
                 batch = [events.popleft() for _ in range(len(events))]
-                await asyncio.to_thread(save, project_id, batch)
+                await asyncio.to_thread(save, project_id, revision, batch)
                 if kind == "Caddy" and time.monotonic() - checked > CADDY_CHECK_INTERVAL:
                     checked = time.monotonic()
-                    await enable_caddy_logs(connection)  # Caddy가 재시작되면 다시 켠다.
+                    await enable_caddy_logs(connection, parser.host)  # Caddy가 재시작되면 다시 켠다.
                 await asyncio.sleep(FLUSH_INTERVAL)
 
         tasks = [asyncio.create_task(read()), asyncio.create_task(flush())]
@@ -263,13 +308,13 @@ async def follow(project_id, owner_id, url):
         connection.close()
 
 
-async def keep_following(project_id, owner_id, url):
+async def keep_following(project_id, owner_id, url, revision):
     delay = 5
     while True:
         started = time.monotonic()
         message = "서버 연결이 끊어져 다시 연결하는 중입니다."
         try:
-            await follow(project_id, owner_id, url)
+            await follow(project_id, owner_id, url, revision)
         except KeyNotInstalled:
             message, delay = "서버에 다시 로그인해야 합니다.", 300
         except TerminalError as error:
@@ -281,7 +326,7 @@ async def keep_following(project_id, owner_id, url):
         if time.monotonic() - started > 60:
             delay = 5
         with contextlib.suppress(Exception):
-            await asyncio.to_thread(set_state, project_id, message)
+            await asyncio.to_thread(set_state, project_id, revision, message)
         await asyncio.sleep(delay)
         delay = min(delay * 2, 300)
 
@@ -289,7 +334,7 @@ async def keep_following(project_id, owner_id, url):
 def enabled_sources():
     with database() as db:
         rows = db.execute("""
-            SELECT id, owner_id, url, ssh_host, ssh_user, ssh_port, traffic_enabled_at FROM projects
+            SELECT id, owner_id, url, probe_revision, ssh_host, ssh_user, ssh_port, traffic_enabled_at FROM projects
             WHERE traffic_enabled = 1 AND ssh_host IS NOT NULL ORDER BY created_at
         """)
         ssh_sources = (tuple(row) for row in rows if not vercel_hostname(row["url"]))
@@ -305,7 +350,7 @@ async def run_traffic():
                 for source in [item for item in tasks if item not in wanted]:
                     tasks.pop(source).cancel()
                 for source in wanted - tasks.keys():
-                    tasks[source] = asyncio.create_task(keep_following(*source[:3]))
+                    tasks[source] = asyncio.create_task(keep_following(*source[:4]))
             except Exception:
                 LOGGER.exception("Traffic sync failed")
             await asyncio.sleep(2)

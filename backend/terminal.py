@@ -112,10 +112,17 @@ def load_target(project_id, user_id):
         return project, terminal_key(db, project_id)
 
 
-def remember_host_key(project_id, host_key):
+def remember_host_key(project_id, owner_id, target, host_key, verified_ip):
     with database() as db:
-        db.execute("UPDATE ssh_terminals SET host_key = ? WHERE project_id = ? AND host_key IS NULL",
-                   (host_key, project_id))
+        updated = db.execute("""
+            UPDATE ssh_terminals SET host_key = ?, verified_ip = COALESCE(?, verified_ip)
+            WHERE project_id = ? AND (host_key IS NULL OR host_key = ?) AND EXISTS (
+                SELECT 1 FROM projects WHERE id = ? AND owner_id = ?
+                    AND ssh_host = ? AND ssh_user = ? AND ssh_port = ?
+            )
+        """, (host_key, verified_ip, project_id, host_key, project_id, owner_id,
+              target["ssh_host"], target["ssh_user"], target["ssh_port"]))
+        return bool(updated.rowcount)
 
 
 async def connect(project_id, user_id, login=None):
@@ -136,6 +143,7 @@ async def connect(project_id, user_id, login=None):
             seen["key"] = " ".join(key.export_public_key().decode().split()[:2])
             return credentials["host_key"] in (None, seen["key"])
 
+    reuse_key = login is None
     login = login or {"client_keys": [asyncssh.import_private_key(credentials["private_key"])],
                       "preferred_auth": "publickey"}
     try:
@@ -149,8 +157,9 @@ async def connect(project_id, user_id, login=None):
         raise KeyNotInstalled("이 서버에는 처음 접속합니다. 한 번만 로그인하면 다음부터 바로 열립니다.") from error
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as error:
         raise TerminalError("SSH 서버에 연결하지 못했습니다. 호스트, 포트, 방화벽을 확인하세요.") from error
-    if credentials["host_key"] is None:
-        remember_host_key(project_id, seen["key"])
+    if not remember_host_key(project_id, user_id, project, seen["key"], addresses[0] if reuse_key else None):
+        connection.close()
+        raise TerminalError("접속 정보가 변경되었습니다. 다시 연결하세요.")
     return connection
 
 

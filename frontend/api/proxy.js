@@ -7,21 +7,22 @@ async function handle(request) {
   const write = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
   const origin = request.headers.get('origin');
   const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
+  const path = url.searchParams.get('__path') || '';
+  const pageView = path === 'page-view' && request.method === 'POST';
 
-  // 백엔드에는 서버 요청으로 전달되므로, 다른 사이트에서 온 변경 요청은 여기서 막는다.
-  if (write && (request.headers.get('sec-fetch-site') === 'cross-site'
+  // 방문 수집 출처는 백엔드가 등록 URL과 대조한다.
+  if (write && !pageView && (request.headers.get('sec-fetch-site') === 'cross-site'
     || (origin && origin !== 'https://' + host))) {
     return new Response(null, { status: 403 });
   }
 
-  const path = url.searchParams.get('__path') || '';
   url.searchParams.delete('__path');
   const target = new URL(BACKEND + '/api/' + path.split('/').map(encodeURIComponent).join('/'));
   if (!target.pathname.startsWith('/api/')) return new Response(null, { status: 404 });
   target.search = url.searchParams.toString();
 
   const headers = new Headers();
-  for (const name of FORWARD) {
+  for (const name of pageView ? ['content-type', 'origin'] : FORWARD) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -40,7 +41,9 @@ async function handle(request) {
   }
 
   const out = new Headers({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-  for (const name of ['content-type', 'retry-after']) {
+  const responseHeaders = ['content-type', 'retry-after'];
+  if (pageView) responseHeaders.push('access-control-allow-origin', 'vary');
+  for (const name of responseHeaders) {
     const value = upstream.headers.get(name);
     if (value) out.set(name, value);
   }

@@ -60,7 +60,7 @@ async def validation_error(_request, error):
 @app.middleware("http")
 async def browser_security(request, call_next):
     if request.url.path.startswith("/api/"):
-        if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.scope["path"] != "/api/page-view":
             origin = request.headers.get("origin")
             local_origin = os.getenv("VOMP_ORIGIN", "").rstrip("/") or str(request.base_url).rstrip("/")
             allowed_web = WEB_ORIGIN and origin == WEB_ORIGIN
@@ -170,28 +170,42 @@ class ProjectAbout(BaseModel):
         return self.description or None, json.dumps(links, ensure_ascii=False) if links else None
 
 
-class ProjectInput(ProjectMetadata, ProjectAbout):
+def with_scheme(value):
+    if re.match(r"^[a-z][a-z0-9+.-]*:", value, re.I) and not re.match(r"^[^/:]+:[0-9]+(?:[/?]|$)", value):
+        return value
+    return "https://" + value
+
+
+class ProjectEdit(ProjectMetadata, ProjectAbout):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1, max_length=2048)
     interval_seconds: int = Field(default=60, ge=5, le=3600)
-    ssh_host: str | None = Field(default=None, max_length=253)
-    ssh_user: str | None = Field(default=None, max_length=64)
-    ssh_port: int = Field(default=22, ge=1, le=65535)
-
-    @model_validator(mode="after")
-    def validate_addresses(self):
+    @field_validator("url")
+    @classmethod
+    def validate_address(cls, value):
+        value = with_scheme(value)
         try:
-            parsed = urlsplit(self.url)
+            parsed = urlsplit(value)
             valid = (
                 parsed.scheme in ("http", "https") and parsed.hostname
                 and parsed.username is None and parsed.password is None
-                and not parsed.fragment and not any(char.isspace() or ord(char) < 32 for char in self.url)
+                and not parsed.fragment and not any(char.isspace() or ord(char) < 32 for char in value)
                 and (parsed.port is None or parsed.port > 0)
             )
         except ValueError:
             valid = False
         if not valid:
             raise ValueError("http:// 또는 https://로 시작하는 주소를 입력하세요.")
+        return value
+
+
+class ProjectInput(ProjectEdit):
+    ssh_host: str | None = Field(default=None, max_length=253)
+    ssh_user: str | None = Field(default=None, max_length=64)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def validate_ssh(self):
         if bool(self.ssh_host) != bool(self.ssh_user):
             raise ValueError("SSH 호스트와 계정 이름을 함께 입력하세요.")
         if self.ssh_host:
@@ -392,6 +406,67 @@ def serialize_project(row):
     return result
 
 
+@api.get("/page-view.js")
+def page_view_script():
+    return Response("""
+(() => {
+  const script = document.currentScript;
+  const url = new URL('./page-view', script.src);
+  fetch(url, {method: 'POST', mode: 'cors', credentials: 'omit', keepalive: true,
+    referrerPolicy: 'no-referrer', body: script.dataset.vompProject}).catch(() => {});
+})();
+""", media_type="application/javascript")
+
+
+@api.post("/page-view", status_code=204)
+async def page_view(request: Request):
+    if not request.headers.get("content-type", "").startswith("text/plain"):
+        return Response(status_code=415)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 16:
+            return Response(status_code=400)
+        body.extend(chunk)
+    if not re.fullmatch(rb"[0-9a-f]{16}", body):
+        return Response(status_code=400)
+    return await asyncio.to_thread(record_page_view, body.decode(), request.headers.get("origin", ""))
+
+
+def web_origin(value):
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None:
+            return parsed.scheme, parsed.hostname.encode("idna").decode().lower(), (
+                parsed.port or (443 if parsed.scheme == "https" else 80))
+    except (UnicodeError, ValueError):
+        pass
+    return None
+
+
+def record_page_view(project_id, origin):
+    minute = int(time.time()) // 60
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        project = db.execute("SELECT url, traffic_discovery, probe_revision FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if (not project or project["traffic_discovery"] != "hosted"
+                or not web_origin(origin) or web_origin(origin) != web_origin(project["url"])):
+            return Response(status_code=403)
+        updated = db.execute("""
+            INSERT INTO browser_visits (project_id, revision, minute, visits) VALUES (?, ?, ?, 1)
+            ON CONFLICT(project_id, revision, minute) DO UPDATE SET visits = visits + 1
+            WHERE visits < 120
+        """, (project_id, project["probe_revision"], minute))
+        if not updated.rowcount:
+            return Response(status_code=429)
+        db.execute("DELETE FROM browser_visits WHERE project_id = ? AND minute < ?", (project_id, minute - 1440))
+    return Response(status_code=204, headers={"Access-Control-Allow-Origin": origin, "Vary": "Origin"})
+
+
+@api.get("/project-capabilities")
+def project_capabilities(user=Depends(signed_in)):
+    return {"organize": True}
+
+
 @api.get("/projects")
 def projects(user=Depends(signed_in)):
     with database() as db:
@@ -419,6 +494,34 @@ def create_project(data: ProjectInput, user=Depends(signed_in)):
         return serialize_project(fetch_project(db, project_id, user["id"]))
 
 
+@api.patch("/projects/{project_id}")
+def edit_project(project_id: str, data: ProjectEdit, user=Depends(signed_in)):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        project = fetch_project(db, project_id, user["id"])
+        db.execute("""
+            UPDATE projects SET name = ?, url = ?, description = ?, links = ?, category = ?,
+                group_name = ?, interval_seconds = ?, next_check = MIN(next_check, COALESCE(last_checked, 0) + ?)
+            WHERE id = ? AND owner_id = ?
+        """, (data.name, data.url, *data.columns(), data.category or None, data.group_name or None,
+              data.interval_seconds, data.interval_seconds, project_id, user["id"]))
+        if data.url != project["url"]:
+            now = int(time.time())
+            db.execute("""
+                UPDATE projects SET status = 'pending', http_code = NULL, response_ms = NULL,
+                    check_message = NULL, last_checked = NULL, next_check = 0,
+                    probe_revision = probe_revision + 1, agent_seen_at = NULL, traffic_enabled = 0,
+                    traffic_kind = NULL, traffic_scope = NULL, traffic_message = NULL,
+                    traffic_discovery = NULL, traffic_address = NULL, traffic_since = ?
+                WHERE id = ? AND owner_id = ?
+            """, (now, project_id, user["id"]))
+            db.execute("""
+                UPDATE incidents SET resolved_at = ?, end_reason = 'address_changed'
+                WHERE project_id = ? AND resolved_at IS NULL
+            """, (now, project_id))
+        return serialize_project(fetch_project(db, project_id, user["id"]))
+
+
 @api.get("/projects/{project_id}")
 def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", user=Depends(signed_in)):
     now = int(time.time())
@@ -428,7 +531,7 @@ def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", u
     with database() as db:
         project = serialize_project(fetch_project(db, project_id, user["id"]))
         incidents = db.execute("""
-            SELECT started_at, resolved_at FROM incidents WHERE project_id = ?
+            SELECT id, started_at, resolved_at, end_reason FROM incidents WHERE project_id = ?
             ORDER BY started_at DESC LIMIT 50
         """, (project_id,)).fetchall()
         samples = db.execute("""
@@ -436,11 +539,24 @@ def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", u
                    SUM(status >= 500) AS errors, ROUND(AVG(duration_ms)) AS latency_ms
             FROM requests WHERE project_id = ? AND occurred_at >= ? AND occurred_at < ?
             GROUP BY bucket
-        """, (step, project_id, start, end)).fetchall()
+        """, (step, project_id, max(start, project["traffic_since"]), end)).fetchall()
         heartbeats = db.execute("""
             SELECT DISTINCT seen_at - seen_at % ? AS bucket FROM collector_heartbeats
             WHERE project_id = ? AND seen_at >= ? AND seen_at < ?
-        """, (step, project_id, start, end)).fetchall()
+        """, (step, project_id, max(start, project["traffic_since"]), end)).fetchall()
+        recent = db.execute("""
+            SELECT COUNT(*) FROM requests WHERE project_id = ? AND occurred_at >= ?
+        """, (project_id, max(now - 3600, project["traffic_since"]))).fetchone()[0]
+        visits = db.execute("""
+            SELECT SUM(visits) FROM browser_visits WHERE project_id = ? AND revision = ? AND minute >= ?
+        """, (project_id, project["probe_revision"], (now - 3600) // 60)).fetchone()[0]
+        browser_samples = db.execute("""
+            SELECT (minute * 60) - (minute * 60) % ? AS bucket, SUM(visits) AS visits
+            FROM browser_visits WHERE project_id = ? AND revision = ? AND minute >= ? AND minute < ?
+            GROUP BY bucket
+        """, (step, project_id, project["probe_revision"], start // 60, (end + 59) // 60)).fetchall()
+        project["recent_requests"] = recent if recent or project["agent_state"] == "live" else None
+        project["recent_visits"] = visits
     by_time = {row["bucket"]: dict(row) for row in samples}
     observed = {row["bucket"] for row in heartbeats}
     series = []
@@ -453,7 +569,10 @@ def project_detail(project_id: str, window: Literal["15", "60", "360"] = "60", u
             "error_rate": round(sample["errors"] * 100 / sample["requests"], 2) if sample else None,
             "latency_ms": sample["latency_ms"] if sample else None,
         })
-    return {"project": project, "incidents": [dict(row) for row in incidents], "series": series}
+    visits_by_time = {row["bucket"]: row["visits"] for row in browser_samples}
+    return {"project": project, "incidents": [dict(row) for row in incidents], "series": series,
+            "visit_series": [{"start": row["start"], "end": row["end"], "requests": visits_by_time.get(row["start"])}
+                             for row in series]}
 
 
 @api.delete("/projects/{project_id}")
@@ -510,7 +629,7 @@ def update_about(project_id: str, data: ProjectAbout, user=Depends(signed_in)):
 def save_terminal(project_id: str, data: TerminalTarget, user=Depends(signed_in)):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        fetch_project(db, project_id, user["id"])
+        project = fetch_project(db, project_id, user["id"])
         account = data.user
         if not account:
             # 주소만 입력하면 이 회원이 같은 서버, 그다음 최근 서버에서 쓴 계정을 사용한다.
@@ -525,7 +644,8 @@ def save_terminal(project_id: str, data: TerminalTarget, user=Depends(signed_in)
                    (data.host, account, data.port, project_id, user["id"]))
         key = terminal_key(db, project_id)
         # 접속 정보를 다시 저장하면 다음 접속에서 서버 키를 새로 확인한다.
-        db.execute("UPDATE ssh_terminals SET host_key = NULL WHERE project_id = ?", (project_id,))
+        if (data.host, account, data.port) != (project["ssh_host"], project["ssh_user"], project["ssh_port"]):
+            db.execute("UPDATE ssh_terminals SET host_key = NULL, verified_ip = NULL WHERE project_id = ?", (project_id,))
         return {"command": install_command(key["public_key"])}
 
 
@@ -557,10 +677,12 @@ async def start_traffic(project_id: str, user=Depends(signed_in)):
     except (OSError, asyncio.TimeoutError, asyncssh.Error) as error:
         raise HTTPException(422, "서버 확인이 중간에 끊어졌습니다. 다시 시도하세요.") from error
     with database() as db:
-        db.execute("""
-            UPDATE projects SET traffic_enabled = 1, traffic_enabled_at = ?, traffic_kind = ?, traffic_message = NULL
-            WHERE id = ? AND owner_id = ?
-        """, (int(time.time()), kind, project_id, user["id"]))
+        updated = db.execute("""
+            UPDATE projects SET traffic_enabled = 1, traffic_auto = 1, traffic_enabled_at = ?, traffic_kind = ?, traffic_message = NULL
+            WHERE id = ? AND owner_id = ? AND probe_revision = ?
+        """, (int(time.time()), kind, project_id, user["id"], project["probe_revision"]))
+        if not updated.rowcount:
+            raise HTTPException(409, "프로젝트 주소가 변경되었습니다. 다시 연결하세요.")
     return {"kind": kind}
 
 
@@ -569,7 +691,7 @@ def stop_traffic(project_id: str, user=Depends(signed_in)):
     with database() as db:
         fetch_project(db, project_id, user["id"])
         db.execute("""
-            UPDATE projects SET traffic_enabled = 0, traffic_message = NULL, agent_seen_at = NULL
+            UPDATE projects SET traffic_enabled = 0, traffic_auto = 0, traffic_message = NULL, agent_seen_at = NULL
             WHERE id = ? AND owner_id = ?
         """, (project_id, user["id"]))
     return {"ok": True}

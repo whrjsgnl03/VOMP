@@ -26,14 +26,17 @@ function parseAddress(text) {
   return { user: match[1] || null, host: port ? port[1] : match[2], port: Number(flag?.[1] || port?.[2] || 22) };
 }
 
-function Setup({ project, api, onSaved }) {
+function Setup({ project, api, onSaved, forTraffic }) {
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const saved = project.ssh_host ? project.ssh_user + '@' + project.ssh_host + (project.ssh_port === 22 ? '' : ':' + project.ssh_port) : '';
 
   async function submit(event) {
     event.preventDefault();
-    const target = parseAddress(new FormData(event.currentTarget).get('address'));
+    const fields = new FormData(event.currentTarget);
+    const target = forTraffic
+      ? { host: fields.get('address').trim(), user: fields.get('user').trim(), port: Number(fields.get('port') || 22) }
+      : parseAddress(fields.get('address'));
     if (!target) return setError('서버 주소를 확인하세요. 예: ubuntu@203.0.113.10');
     setPending(true);
     setError('');
@@ -47,9 +50,17 @@ function Setup({ project, api, onSaved }) {
   }
 
   return <form className="form terminal-setup" onSubmit={submit}>
-    <label>서버 주소<input name="address" defaultValue={saved} maxLength={330} placeholder="ubuntu@203.0.113.10"
-      autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus required /></label>
-    <p className="muted small">한 번 연결한 계정은 기억하므로, 다음부터는 주소만 입력해도 됩니다.</p>
+    <label>{forTraffic && project.traffic_discovery === 'cdn' ? '원본 서버 주소' : '서버 주소'}
+      <input name="address" defaultValue={forTraffic ? project.ssh_host || project.traffic_address || '' : saved}
+        maxLength={330} placeholder={forTraffic ? 'server.example.com' : 'ubuntu@203.0.113.10'}
+        autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus required />
+    </label>
+    {forTraffic ? <>
+      <label>SSH 계정 이름<input name="user" required maxLength={64} defaultValue={project.ssh_user || ''} placeholder="ubuntu" /></label>
+      <details className="ssh-fields"><summary>포트 변경</summary>
+        <label>SSH 포트<input name="port" type="number" min={1} max={65535} defaultValue={project.ssh_port || 22} /></label>
+      </details>
+    </> : <p className="muted small">한 번 연결한 계정은 기억하므로, 다음부터는 주소만 입력해도 됩니다.</p>}
     {error && <div role="alert" className="error">{error}</div>}
     <button className="button primary" disabled={pending}>{pending ? '확인 중…' : '연결'}</button>
   </form>;
@@ -197,7 +208,7 @@ export default function TerminalWindow({ project, api, onClose, onChanged, onRea
         <button type="button" className="icon-button" aria-label="닫기" onClick={onClose}><X size={21} /></button>
       </div>
     </div>
-    {editing ? <Setup project={project} api={api} onSaved={() => { onChanged(); setEditing(false); }} /> : <>
+    {editing ? <Setup forTraffic={Boolean(onReady)} project={project} api={api} onSaved={() => { onChanged(); setEditing(false); }} /> : <>
       {status === 'connecting' && <p className="muted small" role="status">서버에 연결하는 중입니다…</p>}
       {stopped && <div className="terminal-message" role="alert">
         <p>{message}</p>
